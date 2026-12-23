@@ -154,6 +154,22 @@ jobs:
         run: bun --cwd=packages/coding-agent run build
         continue-on-error: true
 
+      # 上游构建脚本在 macOS / Linux 上都输出 dist/omp，Windows 输出 dist/omp.exe；
+      # 若直接上传，发布时同名文件会互相覆盖（macOS 产物因此丢失）。
+      # 这里按平台重命名，保证三个平台的产物能同时进入 Release。
+      - name: 按平台重命名构建产物
+        shell: bash
+        run: |
+          DIST="source/packages/coding-agent/dist"
+          if [ -f "$DIST/omp.exe" ]; then
+            mv "$DIST/omp.exe" "$DIST/${{ matrix.target.artifact }}.exe"
+          elif [ -f "$DIST/omp" ]; then
+            mv "$DIST/omp" "$DIST/${{ matrix.target.artifact }}"
+          else
+            echo "::warning::未找到构建产物（构建可能失败），跳过重命名"
+          fi
+          ls -la "$DIST" || true
+
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
@@ -182,6 +198,12 @@ jobs:
           mkdir -p release-assets
           find artifacts -type f -exec cp {} release-assets/ \;
           ls -la release-assets/
+          # 三个平台的产物已按平台重命名，互不冲突；缺任何一个都给出告警
+          for f in omp-darwin-arm64 omp-linux-x64 omp-windows-x64.exe; do
+            if [ ! -f "release-assets/$f" ]; then
+              echo "::warning::Release 缺少产物: $f"
+            fi
+          done
 
       - name: 创建 Release
         env:
@@ -211,9 +233,11 @@ jobs:
           *由 [Auto Sync Upstream](https://github.com/${{ github.repository }}/actions/workflows/auto-sync.yml) 工作流自动创建*
           EOF
           
-          # 检查该 tag 是否已存在
+          # 检查该 tag 是否已存在：已存在则覆盖上传产物（便于用 force_version 补发 / 修复产物）
           if gh release view "$VERSION" --repo "${{ github.repository }}" &>/dev/null; then
-            echo "Release $VERSION 已存在，跳过创建"
+            echo "Release $VERSION 已存在，覆盖上传产物"
+            gh release upload "$VERSION" --repo "${{ github.repository }}" --clobber release-assets/*
+            echo "产物已更新"
           else
             gh release create "$VERSION" \
               --repo "${{ github.repository }}" \

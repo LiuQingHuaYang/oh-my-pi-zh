@@ -8,7 +8,8 @@ v3 核心改进：
    - 适配 packages/tui/src/overlays/settings-defs.ts（Tab 标题、分组标题、Tab 引言）。
    - 适配移动后的组件路径（welcome.ts, settings-selector.ts 等）。
    - 增加 /skills 等 v18 新命令与新设置项字典。
-2. 兼容性支持：
+2. 适配 v19 的新版设置页、快捷键、欢迎提示和命令行帮助。
+3. 兼容性支持：
    - 自动检测并支持旧版（v16/v17）及最新版（v18+）。
    - 支持命令行传参指定目标源码目录，未传参时自动检测。
 
@@ -33,6 +34,7 @@ if sys.platform == "win32":
 import translations_v17 as v17
 import translations_v18 as v18
 import patch_omp_zh_v2 as v2_data
+from patch_omp_zh_v19 import apply_v19
 
 # ──────────── 1. 目标源码目录解析 ────────────
 def resolve_target_dir():
@@ -142,7 +144,7 @@ def main():
     # ─────────────────────────────────────────────────────────────
     # A. 设置模块 (Settings) 汉化
     # ─────────────────────────────────────────────────────────────
-    print("\n[1/6] 正在处理设置项 (Settings)...")
+    print("\n[1/7] 正在处理设置项 (Settings)...")
 
     # 收集所有潜在的 settings ts 文件
     settings_files = []
@@ -202,7 +204,7 @@ def main():
     # ─────────────────────────────────────────────────────────────
     # B. 设置面板 UI 框架 (Settings UI / Definitions)
     # ─────────────────────────────────────────────────────────────
-    print("\n[2/6] 正在处理设置面板框架与分类定义...")
+    print("\n[2/7] 正在处理设置面板框架与分类定义...")
     defs_total = 0
 
     # 1. 尝试新版 settings-defs.ts
@@ -223,7 +225,7 @@ def main():
     # ─────────────────────────────────────────────────────────────
     # C. 斜杠命令 (/ Slash Commands)
     # ─────────────────────────────────────────────────────────────
-    print("\n[3/6] 正在处理斜杠命令菜单与描述...")
+    print("\n[3/7] 正在处理斜杠命令菜单与描述...")
     cmd_total = 0
     slash_dir = os.path.join(CODING_AGENT_SRC, "slash-commands")
     slash_files = glob.glob(os.path.join(slash_dir, "builtin-*.ts"))
@@ -246,7 +248,7 @@ def main():
     # ─────────────────────────────────────────────────────────────
     # D. TUI 核心组件 (Settings List, Select List, Keybindings)
     # ─────────────────────────────────────────────────────────────
-    print("\n[4/6] 正在处理 TUI 交互列表与快捷键...")
+    print("\n[4/7] 正在处理 TUI 交互列表与快捷键...")
     tui_total = 0
 
     sl_file = os.path.join(TUI_SRC, "components", "settings-list.ts")
@@ -264,7 +266,7 @@ def main():
     # ─────────────────────────────────────────────────────────────
     # E. 欢迎页与设置选择器 (Welcome & Settings Selector)
     # ─────────────────────────────────────────────────────────────
-    print("\n[5/6] 正在处理欢迎屏与设置选择器...")
+    print("\n[5/7] 正在处理欢迎屏与设置选择器...")
     ws_total = 0
 
     # 欢迎页（适配新旧两处路径）
@@ -289,7 +291,7 @@ def main():
     # ─────────────────────────────────────────────────────────────
     # F. 调试与模型角色 (Debug & Model Roles)
     # ─────────────────────────────────────────────────────────────
-    print("\n[6/6] 正在处理调试命令与模型角色...")
+    print("\n[6/7] 正在处理调试命令与模型角色...")
     dm_total = 0
 
     debug_file = os.path.join(CODING_AGENT_SRC, "debug", "index.ts")
@@ -301,8 +303,12 @@ def main():
     grand_total += dm_total
     print(f"  [OK] 调试与模型角色替换 {dm_total} 处")
 
+    print("\n[7/7] 正在处理 v19 设置、命令、快捷键、欢迎页与帮助...")
+    v19_files = apply_v19(REPO_DIR)
+    print(f"  [OK] v19 新界面更新 {v19_files} 个文件")
+
     print("\n" + "=" * 65)
-    print(f"[完成] 中文翻译补丁 v3 应用完成！总共替换 {grand_total} 处。")
+    print(f"[完成] 中文翻译补丁 v3 应用完成！基础词库替换 {grand_total} 处，v19 补译更新 {v19_files} 个文件。")
     print("=" * 65)
 
 

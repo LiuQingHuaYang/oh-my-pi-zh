@@ -1,6 +1,6 @@
-# GitHub Copilot Auto · 原生选模实验版（OMP 19.9.0）
+# GitHub Copilot Auto · 原生选模实验版（OMP 19.9.0 / 19.9.1）
 
-此分支在 OMP v19.9.0 中文补丁上增加 Copilot 原生 Auto。可独立构建使用，无需替换已安装的 OMP，也不需要单独的 SDK、登录程序或手动令牌。
+在 OMP v19.9.0 和 v19.9.1 中文补丁上增加 Copilot 原生 Auto。可独立构建使用，无需替换已安装的 OMP，也不需要单独的 SDK、登录程序或手动令牌。
 
 1. 构建完成后，在上游 OMP 源码目录打开 PowerShell，运行 `& '.\packages\coding-agent\binaries\omp-windows-x64.exe'`。本分支只提供源码补丁，不包含预览二进制。
 2. 如果已经用 OMP 登录 GitHub Copilot，直接输入 `/model github-copilot/auto`。也可以在 `/model` 的 GitHub Copilot 分组选择「Auto · Copilot 自动选模（实验）」。
@@ -23,7 +23,12 @@
 
 ## 从源码重建
 
-仅对官方 v19.9.0（b07ddb6ca52430f54152e66b4212a3b8d524171b）启用。对干净的上游工作副本运行本分支的 `python patch_omp_zh_v3.py <上游目录>`，按项目锁定的 Bun 1.5.0 及原有原生模块构建要求准备依赖。中文补丁后会应用 features/copilot-auto-v19.9.0.patch。不同版本自动跳过此功能，同版本但提交或改动不匹配会中止。两个打包入口沿用同一补丁步骤。
+仅对以下两个官方版本启用：
+
+- v19.9.0（b07ddb6ca52430f54152e66b4212a3b8d524171b）
+- v19.9.1（a1f4b2567db4f911da9f62486a7c2030d35055d2）
+
+对干净的上游工作副本运行本分支的 `python patch_omp_zh_v3.py <上游目录>`，按项目锁定的 Bun 1.5.0 及原有原生模块构建要求准备依赖。中文补丁后会应用 features/copilot-auto-v19.9.0.patch。未列出的版本会跳过此功能，同版本但提交或改动不匹配会中止。两个打包入口沿用同一补丁步骤。
 
 - 路由测试：`bun test packages/ai/test/github-copilot-auto.test.ts`
 - Windows 编译：`bun scripts/ci-release-build-binaries.ts --targets win32-x64`

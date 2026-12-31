@@ -1,11 +1,13 @@
-"""Apply the opt-in Copilot Auto integration to its verified upstream release only."""
+"""Apply the opt-in Copilot Auto integration to verified upstream releases only."""
 
 import json
 from pathlib import Path
 import subprocess
 
-UPSTREAM_VERSION = "19.9.0"
-UPSTREAM_COMMIT = "b07ddb6ca52430f54152e66b4212a3b8d524171b"
+UPSTREAM_COMMITS = {
+    "19.9.0": "b07ddb6ca52430f54152e66b4212a3b8d524171b",
+    "19.9.1": "a1f4b2567db4f911da9f62486a7c2030d35055d2",
+}
 PATCH = Path(__file__).resolve().with_name("features") / "copilot-auto-v19.9.0.patch"
 
 
@@ -27,15 +29,16 @@ def apply_copilot_auto_overlay(repo):
     if not manifest.is_file():
         return False
     version = json.loads(manifest.read_text(encoding="utf-8"))["version"]
-    if version != UPSTREAM_VERSION:
-        print(f"  [跳过] Copilot Auto 仅适配上游 {UPSTREAM_VERSION}，检测到 {version}。")
+    expected = UPSTREAM_COMMITS.get(version)
+    if expected is None:
+        print(f"  [跳过] Copilot Auto 仅适配上游 {', '.join(UPSTREAM_COMMITS)}，检测到 {version}。")
         return False
 
     current = _git(root, "rev-parse", "--verify", "HEAD")
-    if current.returncode or current.stdout.strip() != UPSTREAM_COMMIT:
+    if current.returncode or current.stdout.strip() != expected:
         actual = current.stdout.strip() if current.returncode == 0 else "无法读取上游版本"
         raise CopilotOverlayError(
-            f"Copilot Auto {version} 补丁仅支持上游 {UPSTREAM_COMMIT}，当前为 {actual}。"
+            f"Copilot Auto {version} 补丁仅支持上游 {expected}，当前为 {actual}。"
             "请使用该官方发行版的源码，或先迁移并验证补丁。"
         )
     if not PATCH.is_file():

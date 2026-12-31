@@ -35,6 +35,7 @@ import translations_v17 as v17
 import translations_v18 as v18
 import patch_omp_zh_v2 as v2_data
 from patch_omp_zh_v19 import apply_v19
+from patch_copilot_auto import apply_copilot_auto_overlay, CopilotOverlayError
 
 # ──────────── 1. 目标源码目录解析 ────────────
 def resolve_target_dir():
@@ -306,6 +307,13 @@ def main():
     print("\n[7/7] 正在处理 v19 设置、命令、快捷键、欢迎页与帮助...")
     v19_files = apply_v19(REPO_DIR)
     print(f"  [OK] v19 新界面更新 {v19_files} 个文件")
+
+    # Both standalone and npm CI builds enter here after the v19 translations.
+    try:
+        apply_copilot_auto_overlay(REPO_DIR)
+    except CopilotOverlayError as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(1) from error
 
     print("\n" + "=" * 65)
     print(f"[完成] 中文翻译补丁 v3 应用完成！基础词库替换 {grand_total} 处，v19 补译更新 {v19_files} 个文件。")

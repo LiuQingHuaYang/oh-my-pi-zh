@@ -1,0 +1,3998 @@
+diff --git a/packages/ai/src/auth-gateway/caller-options.ts b/packages/ai/src/auth-gateway/caller-options.ts
+index 907aaef..83f0365 100644
+--- a/packages/ai/src/auth-gateway/caller-options.ts
++++ b/packages/ai/src/auth-gateway/caller-options.ts
+@@ -100,6 +100,7 @@ const OPTION_TIERS = {
+ 	parentProviderSessionState: "server",
+ 	forkEffortControls: "server",
+ 	minimizeEffort: "server",
++	requiredReasoningEffort: "server",
+ 	liveSteering: "server",
+ 	maxInFlightRequests: "server",
+ 	beforeDispatch: "server",
+diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
+index d482ef0..ef0e14a 100644
+--- a/packages/ai/src/providers/anthropic.ts
++++ b/packages/ai/src/providers/anthropic.ts
+@@ -1995,6 +1995,12 @@ const streamAnthropicOnce = (
+ 				) {
+ 					nextParams.anthropic_beta = [...bodyBetas, THINKING_BINDING_CONTROLS_BETA];
+ 				}
++				if (
++					options?.requiredReasoningEffort !== undefined &&
++					(nextParams.model !== model.id || nextParams.output_config?.effort !== options.requiredReasoningEffort)
++				) {
++					throw new Error("Copilot Auto：无法在原模型上按所选推理档位发送，请选择默认档。");
++				}
+ 				nextParams = toWellFormedDeep(nextParams) as typeof nextParams;
+ 				if (transport) {
+ 					const preparedRequest = await transport.prepareRequest(nextParams, requestExtraBetas);
+@@ -4442,7 +4448,7 @@ function buildParams(
+ 		minimizedEffort && minimizedEffort !== "adaptive" ? minimizedEffort : outputConfigEffort,
+ 		context.messages,
+ 		records,
+-		model.compat.supportsPerMessageEffort === true,
++		model.compat.supportsPerMessageEffort === true && options?.requiredReasoningEffort === undefined,
+ 		compactionReplay,
+ 		!compactionRequest,
+ 	);
+diff --git a/packages/ai/src/providers/github-copilot-auto.ts b/packages/ai/src/providers/github-copilot-auto.ts
+new file mode 100644
+index 0000000..eea5572
+--- /dev/null
++++ b/packages/ai/src/providers/github-copilot-auto.ts
+@@ -0,0 +1,423 @@
++import { buildModel } from "@oh-my-pi/pi-catalog/build";
++import { Effort } from "@oh-my-pi/pi-catalog/effort";
++import { mapEffortToAnthropicAdaptiveEffort } from "@oh-my-pi/pi-catalog/model-thinking";
++import { COPILOT_API_VERSION, parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
++import { isUnexpectedSocketCloseMessage, USER_AGENT } from "@oh-my-pi/pi-utils";
++import { LRUCache } from "@oh-my-pi/pi-utils/lru";
++import type { Api, AssistantMessage, Context, FetchImpl, Model, StreamOptions } from "../types";
++import { AssistantMessageEventStream } from "../utils/event-stream";
++import { isRequestDebugEnabled } from "../utils/request-debug";
++import { transportFetch } from "../utils/transport-fetch";
++import {
++	getCopilotIntegrationCacheKey,
++	hasCopilotVisionInput,
++	inferCopilotInitiator,
++	resolveGitHubCopilotBaseUrl,
++} from "./github-copilot-headers";
++
++const provider = "github-copilot";
++const origins = new Set([
++	"https://api.githubcopilot.com",
++	"https://api.individual.githubcopilot.com",
++	"https://api.business.githubcopilot.com",
++	"https://api.enterprise.githubcopilot.com",
++]);
++
++/** Runtime only: the resolver sees the active, filtered Copilot catalog, not a hard-coded substitute. */
++export interface CopilotAutoModel extends Model<Api> {
++	copilotAuto: { resolve: (id: string) => Model<Api> | undefined };
++}
++
++export function isCopilotAuto(model: Model<Api> | undefined): model is CopilotAutoModel {
++	return model?.provider === provider && model.id === "auto" && "copilotAuto" in model;
++}
++
++export const COPILOT_AUTO_EFFORTS = [Effort.Low, Effort.Medium, Effort.High] as const;
++export type CopilotAutoEffort = (typeof COPILOT_AUTO_EFFORTS)[number];
++
++export function isCopilotAutoEffort(value: unknown): value is CopilotAutoEffort {
++	return value === Effort.Low || value === Effort.Medium || value === Effort.High;
++}
++
++/** Refuse borrowed/catalog-guessed tiers, aliases, and anything which promotes to another wire model. */
++function supportsExactAutoEffort(target: Model<Api>, effort: CopilotAutoEffort): boolean {
++	const thinking = target.thinking;
++	const advertised = target.copilotAdvertisedReasoning;
++	if (
++		!target.reasoning ||
++		!thinking?.efforts.includes(effort) ||
++		thinking.unverified ||
++		thinking.dialectUnverified ||
++		advertised?.api !== target.api ||
++		!advertised.efforts.includes(effort) ||
++		(thinking.effortRouting?.[effort] ?? target.id) !== target.id
++	)
++		return false;
++
++	if (target.api === "openai-responses") {
++		const { compat } = target as Model<"openai-responses">;
++		return (
++			compat.supportsReasoningParams &&
++			compat.supportsReasoningEffort &&
++			!compat.omitReasoningEffort &&
++			(compat.reasoningEffortMap?.[effort] ?? thinking.effortMap?.[effort] ?? effort) === effort
++		);
++	}
++	if (target.api === "anthropic-messages") {
++		const { compat } = target as Model<"anthropic-messages">;
++		return (
++			compat.supportsOutputEffort &&
++			((thinking.mode === "anthropic-adaptive" && !compat.disableAdaptiveThinking) ||
++				thinking.mode === "anthropic-budget-effort") &&
++			mapEffortToAnthropicAdaptiveEffort(target, effort) === effort
++		);
++	}
++	// Copilot Chat Completions' OMP adapter does not send reasoning_effort.
++	return false;
++}
++
++function canRoute(model: Model<Api>): boolean {
++	return (
++		model.provider === provider &&
++		(!model.kind || model.kind === "chat") &&
++		!model.transport &&
++		(!model.requestModelId || model.requestModelId === model.id) &&
++		origins.has(model.baseUrl) &&
++		["openai-completions", "openai-responses", "anthropic-messages"].includes(model.api)
++	);
++}
++
++/** Add a picker entry only; no OAuth policy enablement, cached credential, or independent chat command. */
++export function withCopilotAuto(models: Model<Api>[]): Model<Api>[] {
++	const chat: Model<Api>[] = [];
++	for (const model of models) {
++		if (model.provider !== provider) continue;
++		if (model.id === "auto") return models; // a real upstream id takes precedence
++		if (canRoute(model)) chat.push(model);
++	}
++	if (!chat.length) return models;
++	const auto: CopilotAutoModel = {
++		...buildModel({
++			provider,
++			id: "auto",
++			name: "Auto · Copilot 自动选模（实验）",
++			baseUrl: chat[0].baseUrl,
++			api: "openai-completions",
++			input: chat.some(item => item.input.includes("image")) ? ["text", "image"] : ["text"],
++			reasoning: false,
++			pricingStatus: "variable",
++			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++			contextWindow: Math.min(128_000, ...chat.map(item => item.contextWindow ?? 128_000)),
++			maxTokens: Math.min(16_384, ...chat.map(item => item.maxTokens ?? 16_384)),
++		}),
++		// The picker edits a preference, not a capability promised by every routed model.
++		reasoning: true,
++		thinking: { mode: "effort", efforts: COPILOT_AUTO_EFFORTS },
++		copilotAuto: { resolve: id => chat.find(item => item.id === id) },
++	};
++	return [...models, auto];
++}
++
++interface Route {
++	id: string;
++	token: string;
++	expires: number;
++}
++const sessions = new LRUCache<string, Route>({ max: 64 });
++
++function parseRoute(value: unknown): Route {
++	if (
++		value &&
++		typeof value === "object" &&
++		"selected_model" in value &&
++		"session_token" in value &&
++		"expires_at" in value
++	) {
++		const selected = value.selected_model;
++		if (
++			selected &&
++			typeof selected === "object" &&
++			"id" in selected &&
++			typeof selected.id === "string" &&
++			/^[\w.:-]{1,160}$/.test(selected.id) &&
++			selected.id !== "auto" &&
++			typeof value.session_token === "string" &&
++			/^[\x21-\x7e]{1,16384}$/.test(value.session_token) &&
++			typeof value.expires_at === "number" &&
++			Number.isFinite(value.expires_at) &&
++			value.expires_at * 1000 > Date.now()
++		) {
++			return { id: selected.id, token: value.session_token, expires: value.expires_at * 1000 };
++		}
++	}
++	throw new Error("Copilot Auto 返回的模型或会话信息无效，未发送聊天请求。");
++}
++
++/** Never include the raw network error (proxy credentials, URLs and paths can be in it). */
++function selectionConnectionFailure(error: unknown, timedOut: boolean): { message: string; reconnect?: true } {
++	if (timedOut) return { message: "选模请求超时。" };
++	const fallback = "连接中断，未收到 HTTP 响应。可检查当前终端的网络和代理设置。";
++	for (let cause = error, depth = 0; cause instanceof Error && depth < 4; cause = cause.cause, depth++) {
++		const code = "code" in cause && typeof cause.code === "string" ? cause.code : cause.name;
++		if (
++			code === "ECONNRESET" ||
++			code === "EPIPE" ||
++			code === "UND_ERR_SOCKET" ||
++			isUnexpectedSocketCloseMessage(cause.message)
++		) {
++			return { message: "连接被重置或意外断开，未收到 HTTP 响应。", reconnect: true };
++		}
++		switch (code) {
++			case "TimeoutError":
++			case "ETIMEDOUT":
++			case "UND_ERR_CONNECT_TIMEOUT":
++				return { message: "选模请求超时。" };
++			case "ENOTFOUND":
++			case "EAI_AGAIN":
++				return { message: "DNS 解析失败。请检查网络或代理。" };
++			case "UNABLE_TO_GET_ISSUER_CERT":
++			case "UNABLE_TO_GET_ISSUER_CERT_LOCALLY":
++			case "UNABLE_TO_VERIFY_LEAF_SIGNATURE":
++			case "DEPTH_ZERO_SELF_SIGNED_CERT":
++			case "SELF_SIGNED_CERT_IN_CHAIN":
++			case "CERT_HAS_EXPIRED":
++			case "CERT_NOT_YET_VALID":
++			case "ERR_TLS_CERT_ALTNAME_INVALID":
++			case "UNKNOWN_CERTIFICATE_VERIFICATION_ERROR":
++				return { message: "TLS 证书验证失败。请检查系统时间和网络的可信证书设置，不要关闭校验。" };
++			case "ERR_INVALID_URL":
++			case "ERR_INVALID_ARG_TYPE":
++				return { message: "网络或代理配置无效。请检查当前终端的代理设置。" };
++			case "UnexpectedRedirect":
++				return { message: "选模请求收到重定向，未跟随。请检查当前网络或代理。" };
++			case "ConnectionRefused":
++			case "FailedToOpenSocket":
++			case "ECONNREFUSED":
++			case "ENETUNREACH":
++			case "EHOSTUNREACH":
++				return { message: "无法建立连接。请检查当前终端是否能通过现用网络或代理访问 GitHub Copilot。" };
++		}
++	}
++	return { message: fallback };
++}
++
++function selectionHttpFailure(status: number): string {
++	if (status >= 300 && status < 400) return "选模请求收到重定向，未跟随。请检查当前网络或代理。";
++	switch (status) {
++		case 400:
++			return "选模请求格式或客户端标识未获接受。";
++		case 401:
++			return "服务没有接受当前 OMP 凭据。";
++		case 403:
++			return "服务拒绝了当前请求，原因可能是客户端、账号权限或组织策略。";
++		case 404:
++			return "当前地址没有向此请求开放 Auto 路由。";
++		case 407:
++			return "网络代理要求身份验证。";
++		case 429:
++			return "选模请求受到限流。";
++		default:
++			return "服务未能选模。";
++	}
++}
++
++type Options = Omit<StreamOptions, "apiKey">;
++type RoutedOptions = StreamOptions & {
++	preferWebsockets: false;
++	deltaTunnel: false;
++	fallbacks: [];
++	reasoning?: Effort;
++};
++
++/**
++ * Copilot Auto V2: route the most recent user text, then use the normal transport for the
++ * chosen model with its session header. See microsoft/vscode, extensions/copilot/src/platform/
++ * endpoint/node/{autoV2Fetcher,automodeService,autoChatEndpoint}.ts. Access is not guaranteed.
++ */
++async function resolveRoute(
++	model: CopilotAutoModel,
++	context: Context,
++	apiKey: string,
++	options: Options,
++): Promise<{ model: Model<Api>; options: RoutedOptions }> {
++	const credential = parseGitHubCopilotApiKey(apiKey);
++	const base = resolveGitHubCopilotBaseUrl(model.baseUrl, apiKey);
++	if (
++		!base ||
++		!origins.has(base) ||
++		credential.enterpriseUrl ||
++		model.transport ||
++		typeof model.copilotAuto?.resolve !== "function"
++	) {
++		throw new Error("Copilot Auto 仅支持 GitHub 官方云端与当前模型列表。请重新选择模型或改用具体模型。");
++	}
++	if (isRequestDebugEnabled()) throw new Error("请关闭 PI_REQ_DEBUG 后使用 Copilot Auto，以免保存会话凭证。");
++	options.signal?.throwIfAborted();
++	const vision = hasCopilotVisionInput(context.messages);
++	const key = options.sessionId
++		? JSON.stringify([getCopilotIntegrationCacheKey(apiKey, base), options.sessionId])
++		: undefined;
++	const cached = key ? sessions.get(key) : undefined;
++	let route = cached && cached.expires > Date.now() + 30_000 ? cached : undefined;
++	let target = route && model.copilotAuto.resolve(route.id);
++	const http = transportFetch(model, options.fetch);
++	if (!route || !target || (vision && !target.input.includes("image"))) {
++		const user = context.messages.findLast(message => message.role === "user" && !message.synthetic);
++		const prompt =
++			user?.role === "user"
++				? (typeof user.content === "string"
++						? user.content
++						: user.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n")
++					).trim()
++				: "";
++		if (!prompt) throw new Error("Copilot Auto 需要一段用户文本才能选模。");
++		const timeout = AbortSignal.timeout(10_000);
++		const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
++		const init: RequestInit = {
++			method: "POST",
++			// Preserve the status for diagnosis, but never follow Location with the prompt or bearer.
++			redirect: "manual",
++			signal,
++			headers: {
++				Authorization: "Bearer " + credential.accessToken,
++				"User-Agent": USER_AGENT,
++				"X-GitHub-Api-Version": COPILOT_API_VERSION,
++				"Content-Type": "application/json",
++				Accept: "application/json",
++				"X-Initiator": options.initiatorOverride ?? inferCopilotInitiator(context.messages),
++			},
++			body: JSON.stringify({ prompt, ...(vision ? { has_image: true } : {}) }),
++		};
++
++		// Bun may hand a POST a pooled socket that a proxy just closed. Reconnect only
++		// for a reset before response headers, with the same route, auth and deadline.
++		// This is model selection only: never replay a chat or an HTTP rejection here.
++		let response: Response;
++		for (let attempt = 1; ; attempt++) {
++			options.signal?.throwIfAborted();
++			if (timeout.aborted) throw new Error("Copilot Auto /auto：选模请求超时。");
++			options.beforeDispatch?.();
++			try {
++				response = await http(base + "/auto", attempt === 1 ? init : { ...init, keepalive: false });
++				break;
++			} catch (error) {
++				options.signal?.throwIfAborted();
++				const failure = selectionConnectionFailure(error, timeout.aborted);
++				if (failure.reconnect && attempt === 1 && (options.maxHttpAttempts ?? 2) > 1) continue;
++				const note = attempt > 1 ? "已重连一次，" : "";
++				throw new Error("Copilot Auto /auto：" + note + failure.message);
++			}
++		}
++		if (!response.ok) {
++			await response.body?.cancel().catch(() => {});
++			throw new Error(
++				`Copilot Auto /auto (HTTP ${response.status})：${selectionHttpFailure(response.status)} 未发送聊天请求。`,
++			);
++		}
++		const data: unknown = await response.json().catch(() => {
++			options.signal?.throwIfAborted();
++			if (timeout.aborted) throw new Error("Copilot Auto /auto：读取选模响应超时。");
++			return null;
++		});
++		route = parseRoute(data);
++		target = model.copilotAuto.resolve(route.id);
++	}
++	if (
++		!target ||
++		!canRoute(target) ||
++		target.id !== route.id ||
++		resolveGitHubCopilotBaseUrl(target.baseUrl, apiKey) !== base
++	) {
++		throw new Error("Copilot Auto 选择了当前列表中不可用的模型 " + route.id + "，未发送聊天请求。");
++	}
++	if (vision && !target.input.includes("image"))
++		throw new Error("Copilot Auto 选择的模型不支持图片，未发送聊天请求。");
++	if (context.tools?.length && target.supportsTools === false)
++		throw new Error("Copilot Auto 选择的模型不支持工具，未发送聊天请求。");
++	options.signal?.throwIfAborted();
++	if (key) sessions.set(key, route);
++	const selected = route;
++
++	// Never allow the Auto token to follow a redirect, reach a different host, or be stored
++	// on a model. Use OMP's actual identity, not a first-party editor/CLI, even on denial.
++	const fetch: FetchImpl = async (input, init) => {
++		const url = new URL(input instanceof Request ? input.url : input);
++		if (url.origin !== base || !["/responses", "/chat/completions", "/v1/messages"].includes(url.pathname)) {
++			throw new Error("Copilot Auto 拒绝向其他地址发送会话凭证。");
++		}
++		const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
++		for (const name of ["Editor-Version", "Editor-Plugin-Version", "Copilot-Integration-Id", "Copilot-Harness-Id"])
++			headers.delete(name);
++		if (headers.get("Authorization") !== "Bearer " + credential.accessToken) {
++			throw new Error("Copilot Auto 选模与聊天凭据不一致，已停止请求。");
++		}
++		headers.set("User-Agent", USER_AGENT);
++		headers.set("Copilot-Session-Token", selected.token);
++		const result = await http(input, { ...init, headers, redirect: "error" });
++		if (!result.ok && key && sessions.get(key) === selected) sessions.delete(key);
++		return result;
++	};
++	return {
++		model: target,
++		options: {
++			apiKey,
++			fetch,
++			preferWebsockets: false,
++			deltaTunnel: false,
++			fallbacks: [],
++			// An explicit identity disables the old adapter's alternative-client retry.
++			headers: { ...options.headers, "Copilot-Integration-Id": "omp" },
++		},
++	};
++}
++
++export function streamCopilotAuto(
++	model: CopilotAutoModel,
++	context: Context,
++	apiKey: string | undefined,
++	options: Options,
++	run: (target: Model<Api>, options: RoutedOptions) => AssistantMessageEventStream,
++	requestedEffort?: Effort,
++): AssistantMessageEventStream {
++	const outer = new AssistantMessageEventStream();
++	void (async () => {
++		try {
++			if (!apiKey) throw new Error("请先使用 OMP 原有的 /login 登录 GitHub Copilot。");
++			if (requestedEffort !== undefined && !isCopilotAutoEffort(requestedEffort)) {
++				throw new Error("Copilot Auto 仅支持 low、medium、high 或默认档。");
++			}
++			const resolved = await resolveRoute(model, context, apiKey, options);
++			options.signal?.throwIfAborted();
++			const effort =
++				requestedEffort !== undefined && supportsExactAutoEffort(resolved.model, requestedEffort)
++					? requestedEffort
++					: undefined;
++			const inner = run(resolved.model, {
++				...resolved.options,
++				reasoning: effort,
++				requiredReasoningEffort: effort,
++				...(effort !== undefined && { minimizeEffort: false }),
++			});
++			// Persist the server's selection separately. The concrete model stays in
++			// message.model for accounting, history replay and provider-specific decoding.
++			const mark = (message: AssistantMessage): AssistantMessage =>
++				message.stopReason === "error" || message.stopReason === "aborted"
++					? message
++					: {
++							...message,
++							copilotAutoSelectedModel: resolved.model.id,
++							...(requestedEffort !== undefined && {
++								copilotAutoEffort: { requested: requestedEffort, sent: effort !== undefined },
++							}),
++						};
++			for await (const event of inner) {
++				outer.push(event.type === "done" ? { ...event, message: mark(event.message) } : event);
++				if (outer.done) return;
++			}
++			if (!outer.done) outer.end(mark(await inner.result()));
++		} catch (error) {
++			outer.fail(error);
++		}
++	})();
++	return outer;
++}
+diff --git a/packages/ai/src/providers/openai-responses.ts b/packages/ai/src/providers/openai-responses.ts
+index e03de0a..3ab2f3a 100644
+--- a/packages/ai/src/providers/openai-responses.ts
++++ b/packages/ai/src/providers/openai-responses.ts
+@@ -908,6 +908,7 @@ const streamOpenAIResponsesOnce = (
+ 					resolvedBaseUrl,
+ 					typeof requestParams.model === "string" ? requestParams.model : model.id,
+ 				);
++				if (options?.requiredReasoningEffort !== undefined) return fallbackKey;
+ 				const requestReasoningEffortFallback = requestReasoningEffortFallbacks.has(fallbackKey)
+ 					? requestReasoningEffortFallbacks.get(fallbackKey)
+ 					: getOpenAIReasoningEffortFallback(providerSessionState, fallbackKey);
+@@ -1035,6 +1036,13 @@ const streamOpenAIResponsesOnce = (
+ 			const openResponsesStream = async (
+ 				requestParams: OpenAIResponsesSamplingParams,
+ 			): Promise<AsyncIterable<ResponseStreamEvent>> => {
++				if (
++					options?.requiredReasoningEffort !== undefined &&
++					(requestParams.model !== model.id ||
++						readOpenAIReasoningEffort(requestParams) !== options.requiredReasoningEffort)
++				) {
++					throw new Error("Copilot Auto：无法在原模型上按所选推理档位发送，请选择默认档。");
++				}
+ 				activeReasoningEffortFallbackKey = createOpenAIReasoningEffortFallbackKey(
+ 					"responses",
+ 					resolvedBaseUrl,
+@@ -1209,7 +1217,10 @@ const streamOpenAIResponsesOnce = (
+ 						} catch (error) {
+ 							const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
+ 							const reasoningEffortFallback =
+-								activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
++								options?.requiredReasoningEffort === undefined &&
++								activeReasoningEffortFallbackKey &&
++								activeRequestParams &&
++								!requestSignal.aborted
+ 									? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, activeRequestParams, {
+ 											explicitDisable:
+ 												options?.forceReasoningOff === true || options?.disableReasoning === true,
+@@ -2186,7 +2197,13 @@ function applyResponsesStableEffort(
+ 	options: OpenAIResponsesOptions | undefined,
+ 	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
+ ): void {
+-	if (!model.compat.supportsConfigurationUpdate || model.reasoningMode === "pro" || !providerSessionState) return;
++	if (
++		options?.requiredReasoningEffort !== undefined ||
++		!model.compat.supportsConfigurationUpdate ||
++		model.reasoningMode === "pro" ||
++		!providerSessionState
++	)
++		return;
+ 	const reasoning = params.reasoning;
+ 	if (!reasoning || !("effort" in reasoning)) return;
+ 	const effort = reasoning.effort;
+diff --git a/packages/ai/src/stream.ts b/packages/ai/src/stream.ts
+index 5a7f17e..3fed441 100644
+--- a/packages/ai/src/stream.ts
++++ b/packages/ai/src/stream.ts
+@@ -48,6 +48,7 @@ import type { AntigravityCliOptions } from "./providers/antigravity-cli";
+ import type { AppleFoundationModelsOptions } from "./providers/apple-foundation-models";
+ import type { CursorOptions } from "./providers/cursor";
+ import type { DevinOptions } from "./providers/devin";
++import { isCopilotAuto, streamCopilotAuto } from "./providers/github-copilot-auto";
+ import { streamGitLabDuo } from "./providers/gitlab-duo";
+ import { type GitLabDuoWorkflowOptions, streamGitLabDuoWorkflow } from "./providers/gitlab-duo-workflow";
+ import type { GoogleOptions } from "./providers/google";
+@@ -551,6 +552,16 @@ function streamUnguarded<TApi extends Api>(
+ 			streamUnguarded(resolvedModel, context, options),
+ 		);
+ 	}
++	if (isCopilotAuto(model)) {
++		assertProviderEnabled(model.provider);
++		return streamCopilotAuto(
++			model,
++			context,
++			options?.apiKey || getEnvApiKey(model.provider),
++			options ?? {},
++			(target, routed) => streamUnguarded(target, context, { ...options, ...routed }),
++		);
++	}
+ 	// Cursor's tool calls and results travel through exec handlers, outside the request: there
+ 	// is no wire copy to defuse or reply to restore.
+ 	if (model.api === "cursor-agent") return streamWire(model, context, options);
+@@ -1128,6 +1139,19 @@ function streamSimpleRequest<TApi extends Api>(
+ 		);
+ 	}
+ 
++	if (isCopilotAuto(model)) {
++		assertProviderEnabled(model.provider);
++		const key = typeof requestOptions.apiKey === "string" ? requestOptions.apiKey : getEnvApiKey(model.provider);
++		return streamCopilotAuto(
++			model,
++			context,
++			key,
++			requestOptions,
++			(target, routed) => streamSimpleAttempt(target, context, { ...requestOptions, ...routed }),
++			requestOptions.disableReasoning || requestOptions.forceReasoningOff ? undefined : requestOptions.reasoning,
++		);
++	}
++
+ 	if (requestOptions.reasoning === Effort.Persistent) {
+ 		// Persistent is unused once reasoning is off. Checking it here throws
+ 		// before dispatch; leaving it set makes GitLab Duo fetch a direct-access
+@@ -1687,6 +1711,7 @@ function mapOptionsForApi<TApi extends Api>(
+ 		parentProviderSessionState: options?.parentProviderSessionState,
+ 		statefulResponses: options?.statefulResponses,
+ 		minimizeEffort: options?.minimizeEffort,
++		requiredReasoningEffort: options?.requiredReasoningEffort,
+ 		liveSteering: options?.liveSteering,
+ 		maxInFlightRequests: options?.maxInFlightRequests,
+ 		beforeDispatch: options?.beforeDispatch,
+diff --git a/packages/ai/src/types.ts b/packages/ai/src/types.ts
+index f99464c..d5c610c 100644
+--- a/packages/ai/src/types.ts
++++ b/packages/ai/src/types.ts
+@@ -866,6 +866,8 @@ export interface StreamOptions {
+ 	 * Google transports use their native thinking-off controls.
+ 	 */
+ 	forceReasoningOff?: boolean;
++	/** Auto may require an exact tier; reject rather than send a different one. */
++	requiredReasoningEffort?: Effort;
+ 	/**
+ 	 * Provider-scoped mutable state store for this agent session.
+ 	 * Providers can use this to persist transport/session state between turns.
+@@ -1925,6 +1927,10 @@ export interface AssistantMessage {
+ 	api: Api;
+ 	provider: Provider;
+ 	model: string;
++	/** Concrete model selected by GitHub for this Copilot Auto reply. Absent for direct requests. */
++	copilotAutoSelectedModel?: string;
++	/** Only the outgoing requested tier is recorded; not a claim about internal model computation. */
++	copilotAutoEffort?: { requested: Effort.Low | Effort.Medium | Effort.High; sent: boolean };
+ 	/** Stored credential row that produced this turn; absent for external or unknown keys. */
+ 	credentialId?: number;
+ 	contextSnapshot?: ContextSnapshot;
+diff --git a/packages/ai/test/github-copilot-auto.test.ts b/packages/ai/test/github-copilot-auto.test.ts
+new file mode 100644
+index 0000000..442b998
+--- /dev/null
++++ b/packages/ai/test/github-copilot-auto.test.ts
+@@ -0,0 +1,402 @@
++import { describe, expect, it } from "bun:test";
++import { Effort } from "@oh-my-pi/pi-catalog/effort";
++import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
++import { USER_AGENT } from "@oh-my-pi/pi-utils";
++import { isCopilotAuto, withCopilotAuto } from "../src/providers/github-copilot-auto";
++import { stream, streamSimple } from "../src/stream";
++import type { Context } from "../src/types";
++import { captureFetch, jsonResponse, sse } from "./helpers/tai10-copilot";
++
++const provider = "github-copilot";
++const chat = getBundledModel(provider, "gpt-4o");
++const responses = getBundledModel(provider, "gpt-5.2");
++const anthropic = getBundledModel(provider, "claude-sonnet-4.5");
++const choices = [chat, responses, anthropic].map(model => ({ ...model, resolveHeaders: async () => model.headers }));
++const auto = withCopilotAuto(choices).find(isCopilotAuto)!;
++const base = "https://api.business.githubcopilot.com";
++const credential = JSON.stringify({ token: "test-only-fake-access", apiEndpoint: base });
++const context: Context = {
++	systemPrompt: ["keep this in chat"],
++	messages: [
++		{ role: "user", content: "prior turn", timestamp: 0 },
++		{ role: "user", content: [{ type: "text", text: "current prompt" }], timestamp: 1 },
++	],
++};
++const decision = (id = chat.id, token = "test-only-fake-session") =>
++	jsonResponse(200, {
++		selected_model: { id },
++		session_token: token,
++		expires_at: Math.floor(Date.now() / 1000) + 3600,
++	});
++function reply() {
++	const chunk = (delta: unknown, finish_reason: string | null) => ({
++		id: "chatcmpl-demo",
++		object: "chat.completion.chunk",
++		created: 0,
++		model: chat.id,
++		choices: [{ index: 0, delta, finish_reason }],
++	});
++	return sse([chunk({ role: "assistant", content: "routed response" }, null), chunk({}, "stop")], true);
++}
++
++describe("GitHub Copilot Auto", () => {
++	it("does not offer a second Auto on upstream support or route a proxy/non-Copilot account", () => {
++		const plain = [{ ...chat, id: "auto" }, chat];
++		expect(withCopilotAuto(plain)).toBe(plain);
++		const other = [
++			{ ...chat, baseUrl: "https://example.invalid" },
++			{ ...chat, provider: "openai" },
++		];
++		expect(withCopilotAuto(other)).toBe(other);
++	});
++	it("uses the OMP credential resolver, routes only the current text, then sends ordinary chat history with tools", async () => {
++		const { fetch, requests } = captureFetch((_, call) => (call === 1 ? decision() : reply()));
++		const result = await streamSimple(
++			auto,
++			{
++				...context,
++				tools: [{ name: "lookup", description: "lookup", parameters: { type: "object", properties: {} } }],
++			},
++			{ apiKey: () => ({ apiKey: credential, credentialId: 17 }), fetch },
++		).result();
++		expect(result.stopReason).toBe("stop");
++		expect(result.model).toBe(chat.id);
++		expect(result.copilotAutoSelectedModel).toBe(chat.id);
++		expect(result.credentialId).toBe(17);
++		expect(requests.map(r => r.url)).toEqual([base + "/auto", base + "/chat/completions"]);
++		const [route, completion] = requests;
++		expect(route.body).toEqual({ prompt: "current prompt" });
++		expect(route.headers.has("Copilot-Session-Token")).toBe(false);
++		expect(completion.headers.get("Copilot-Session-Token")).toBe("test-only-fake-session");
++		expect(completion.body?.model).toBe(chat.id);
++		expect(JSON.stringify(completion.body?.messages)).toContain("prior turn");
++		expect(JSON.stringify(completion.body?.tools)).toContain("lookup");
++		for (const request of requests) {
++			expect(request.headers.get("Authorization")).toBe("Bearer test-only-fake-access");
++			expect(request.headers.get("User-Agent")).toBe(USER_AGENT);
++			expect(request.headers.has("Copilot-Integration-Id")).toBe(false);
++			expect(request.headers.has("Copilot-Harness-Id")).toBe(false);
++			expect(request.headers.has("Editor-Version")).toBe(false);
++		}
++		expect(route.init?.redirect).toBe("manual");
++		expect(completion.init?.redirect).toBe("error");
++	});
++	it.each([
++		[responses, "/responses"],
++		[anthropic, "/v1/messages"],
++	] as const)("uses the chosen model's native transport %#", async (target, path) => {
++		const { fetch, requests } = captureFetch((_, call) =>
++			call === 1 ? decision(target.id) : jsonResponse(403, { error: { message: "denied" } }),
++		);
++		const result = await stream(auto, context, { apiKey: credential, fetch, maxHttpAttempts: 1 }).result();
++		expect(result.stopReason).toBe("error");
++		expect(result.copilotAutoSelectedModel).toBeUndefined();
++		expect(requests.map(r => r.url)).toEqual([base + "/auto", base + path]);
++		expect(requests[1].body?.model).toBe(target.id);
++		expect(requests[1].headers.get("Copilot-Session-Token")).toBe("test-only-fake-session");
++	});
++	it("reuses a session only within one account and one conversation", async () => {
++		let routes = 0;
++		const { fetch, requests } = captureFetch(r =>
++			r.url.endsWith("/auto") ? decision(chat.id, "route-" + ++routes) : reply(),
++		);
++		for (const [apiKey, sessionId] of [
++			[credential, "first"],
++			[credential, "first"],
++			["new-account", "first"],
++			[credential, "second"],
++		]) {
++			await streamSimple(auto, context, { apiKey, sessionId, fetch }).result();
++		}
++		expect(requests.filter(r => !r.url.endsWith("/auto")).map(r => r.headers.get("Copilot-Session-Token"))).toEqual([
++			"route-1",
++			"route-1",
++			"route-2",
++			"route-3",
++		]);
++	});
++	it.each([400, 401, 403, 404, 407, 429, 503])(
++		"does not send a chat or switch models when /auto returns %d",
++		async status => {
++			const { fetch, requests } = captureFetch(() => jsonResponse(status, { error: "test-only-secret" }));
++			await expect(streamSimple(auto, context, { apiKey: credential, fetch }).result()).rejects.toThrow(
++				"HTTP " + status,
++			);
++			expect(requests.map(r => r.url)).toEqual([base + "/auto"]);
++		},
++	);
++
++	it("reconnects on a reset before selection headers and sends the chat only once", async () => {
++		const { fetch, requests } = captureFetch((_, call) => {
++			if (call === 1)
++				throw new Error("transport", { cause: Object.assign(new Error("closed"), { code: "ECONNRESET" }) });
++			return call === 2 ? decision() : reply();
++		});
++		const result = await streamSimple(auto, context, { apiKey: credential, fetch }).result();
++		expect(result.stopReason).toBe("stop");
++		expect(requests.map(r => r.url)).toEqual([base + "/auto", base + "/auto", base + "/chat/completions"]);
++		expect(requests[1].init?.keepalive).toBe(false);
++		expect(requests[1].init?.signal).toBe(requests[0].init?.signal);
++		expect(requests[1].init?.redirect).toBe("manual");
++		expect(requests[1].headers.get("Authorization")).toBe("Bearer test-only-fake-access");
++		expect(requests[1].body).toEqual(requests[0].body);
++		expect(requests[2].headers.get("Copilot-Session-Token")).toBe("test-only-fake-session");
++	});
++	it.each([1, 2, 5])(
++		"bounds selection reconnection within a %d attempt budget and hides network details",
++		async budget => {
++			const { fetch, requests } = captureFetch(() => {
++				throw Object.assign(new Error("private-network-address"), { code: "ECONNRESET" });
++			});
++			const error = await streamSimple(auto, context, { apiKey: credential, fetch, maxHttpAttempts: budget })
++				.result()
++				.catch(error => error);
++			const message = error instanceof Error ? error.message : "";
++			expect(message).toContain("连接被重置");
++			expect(message).not.toContain("private-network-address");
++			expect(message.includes("已重连一次")).toBe(budget > 1);
++			expect(requests.map(r => r.url)).toEqual(Array(Math.min(2, budget)).fill(base + "/auto"));
++		},
++	);
++	it("does not reconnect a canceled selection", async () => {
++		const controller = new AbortController();
++		const { fetch, requests } = captureFetch(() => {
++			controller.abort(new Error("user canceled"));
++			throw Object.assign(new Error("closed"), { code: "ECONNRESET" });
++		});
++		await expect(
++			streamSimple(auto, context, { apiKey: credential, fetch, signal: controller.signal }).result(),
++		).rejects.toThrow("user canceled");
++		expect(requests).toHaveLength(1);
++	});
++	it("rechecks dispatch permission before reconnecting", async () => {
++		const { fetch, requests } = captureFetch(() => {
++			throw new Error("The socket connection was closed unexpectedly");
++		});
++		let count = 0;
++		const beforeDispatch = () => {
++			if (++count > 1) throw new Error("dispatch refused");
++		};
++		await expect(streamSimple(auto, context, { apiKey: credential, fetch, beforeDispatch }).result()).rejects.toThrow(
++			"dispatch refused",
++		);
++		expect(requests).toHaveLength(1);
++	});
++	it("reports a redirect status without following it or displaying its URL", async () => {
++		const location = "https://example.invalid/login?secret=test-only-redacted";
++		const { fetch, requests } = captureFetch(() => new Response(null, { status: 307, headers: { location } }));
++		const result = await streamSimple(auto, context, { apiKey: credential, fetch })
++			.result()
++			.catch(error => error);
++		const message = result instanceof Error ? result.message : "";
++		expect(message).toContain("HTTP 307");
++		expect(message).toContain("未跟随");
++		expect(message).not.toContain(location);
++		expect(requests.map(r => r.url)).toEqual([base + "/auto"]);
++		expect(requests[0].init?.redirect).toBe("manual");
++	});
++	it.each([
++		["DNS 解析失败", "ENOTFOUND"],
++		["TLS 证书验证失败", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY"],
++		["无法建立连接", "ConnectionRefused"],
++		["网络或代理配置无效", "ERR_INVALID_URL"],
++		["选模请求超时", "ETIMEDOUT"],
++		["未收到 HTTP 响应", "SECRET_RUNTIME_STRING"],
++	])("reports a safe transport error, %s", async (detail, code) => {
++		const secret = "https://user:private@example.invalid/token";
++		const { fetch, requests } = captureFetch(() => {
++			throw new Error(secret, { cause: Object.assign(new Error(secret), { code }) });
++		});
++		const result = await streamSimple(auto, context, { apiKey: credential, fetch })
++			.result()
++			.catch(error => error);
++		const message = result instanceof Error ? result.message : "";
++		expect(message).toContain(detail);
++		expect(message).not.toContain(secret);
++		expect(message).not.toContain(code);
++		expect(requests.map(r => r.url)).toEqual([base + "/auto"]);
++	});
++	it.each([
++		() => decision("unknown-model"),
++		() => decision("auto"),
++		() => decision(chat.id, "bad\nheader"),
++		() => jsonResponse(200, { selected_model: { id: chat.id } }),
++		() => jsonResponse(200, { selected_model: { id: chat.id }, session_token: "expired", expires_at: 1 }),
++	])("refuses unsupported or incomplete route data %#", async respond => {
++		const { fetch, requests } = captureFetch(respond);
++		await expect(streamSimple(auto, context, { apiKey: credential, fetch }).result()).rejects.toThrow("Copilot Auto");
++		expect(requests.map(r => r.url)).toEqual([base + "/auto"]);
++	});
++	it("does not leak credentials to a substituted endpoint", async () => {
++		const { fetch, requests } = captureFetch();
++		await expect(
++			streamSimple(auto, context, {
++				apiKey: JSON.stringify({ token: "dummy", apiEndpoint: "https://api.githubcopilot.com.example.invalid" }),
++				fetch,
++			}).result(),
++		).rejects.toThrow("Copilot Auto");
++		expect(requests).toHaveLength(0);
++	});
++	it("does not change a normal model's wire request", async () => {
++		const { fetch, requests } = captureFetch(() => reply());
++		const result = await streamSimple(chat, context, { apiKey: credential, fetch }).result();
++		expect(result.copilotAutoSelectedModel).toBeUndefined();
++		expect(requests.map(r => r.url)).toEqual([base + "/chat/completions"]);
++		expect(requests[0].headers.has("Copilot-Session-Token")).toBe(false);
++	});
++});
++
++function responsesReply() {
++	const ids = { item_id: "auto-effort-output", output_index: 0, content_index: 0 };
++	const item = { type: "message", id: ids.item_id, role: "assistant", status: "in_progress", content: [] };
++	const part = { type: "output_text", text: "fixture answer", annotations: [] };
++	return sse([
++		{ type: "response.output_item.added", output_index: 0, item },
++		{ type: "response.content_part.added", ...ids, part: { ...part, text: "" } },
++		{ type: "response.output_text.delta", ...ids, delta: part.text },
++		{ type: "response.content_part.done", ...ids, part },
++		{ type: "response.output_item.done", output_index: 0, item: { ...item, status: "completed", content: [part] } },
++		{
++			type: "response.completed",
++			response: {
++				id: "auto-effort-response",
++				status: "completed",
++				output: [],
++				usage: { input_tokens: 4, output_tokens: 2, total_tokens: 6 },
++			},
++		},
++	]);
++}
++
++describe("GitHub Copilot Auto effort preferences", () => {
++	const effortModel = {
++		...responses,
++		copilotAdvertisedReasoning: { api: "openai-responses", efforts: [Effort.Low, Effort.Medium, Effort.High] },
++	} as const;
++	const pickEffort = (model = effortModel) => withCopilotAuto([model, chat]).find(isCopilotAuto)!;
++	it.each([Effort.Low, Effort.Medium, Effort.High])(
++		"requests exactly %s on the selected Responses model",
++		async effort => {
++			const { fetch, requests } = captureFetch((_, i) => (i === 1 ? decision(effortModel.id) : responsesReply()));
++			const result = await streamSimple(pickEffort(), context, {
++				apiKey: credential,
++				fetch,
++				reasoning: effort,
++				minimizeEffort: true,
++			}).result();
++			expect(requests[0]?.body).toEqual({ prompt: "current prompt" });
++			expect(requests[1]?.body?.reasoning).toMatchObject({ effort });
++			expect(requests[1]?.body?.model).toBe(effortModel.id);
++			expect(result.stopReason).toBe("stop");
++			expect(result.copilotAutoSelectedModel).toBe(effortModel.id);
++			expect(result.copilotAutoEffort).toEqual({ requested: effort, sent: true });
++		},
++	);
++	it("does not set an override by default or change the selected model", async () => {
++		const { fetch, requests } = captureFetch((_, i) => (i === 1 ? decision(effortModel.id) : responsesReply()));
++		const result = await streamSimple(pickEffort(), context, { apiKey: credential, fetch }).result();
++		expect(requests[1]?.body?.reasoning).toBeUndefined();
++		expect(result.stopReason).toBe("stop");
++		expect(result.copilotAutoSelectedModel).toBe(effortModel.id);
++		expect(result.copilotAutoEffort).toBeUndefined();
++	});
++	it("does not assume a tier from a bundled family; marks high not sent", async () => {
++		const { fetch, requests } = captureFetch((_, i) => (i === 1 ? decision(responses.id) : responsesReply()));
++		const result = await streamSimple(auto, context, { apiKey: credential, fetch, reasoning: Effort.High }).result();
++		expect(requests[1]?.body?.reasoning).toBeUndefined();
++		expect(result.stopReason).toBe("stop");
++		expect(result.copilotAutoSelectedModel).toBe(responses.id);
++		expect(result.copilotAutoEffort).toEqual({ requested: Effort.High, sent: false });
++	});
++	it("answers on the same non-reasoning model without sending low", async () => {
++		const { fetch, requests } = captureFetch((_, i) => (i === 1 ? decision(chat.id) : reply()));
++		const result = await streamSimple(pickEffort(), context, {
++			apiKey: credential,
++			fetch,
++			reasoning: Effort.Low,
++		}).result();
++		expect(requests[1]?.body?.reasoning_effort).toBeUndefined();
++		expect(result.stopReason).toBe("stop");
++		expect(result.copilotAutoSelectedModel).toBe(chat.id);
++		expect(result.copilotAutoEffort).toEqual({ requested: Effort.Low, sent: false });
++	});
++	it("does not replace or retry a rejected tier with another effort or model", async () => {
++		const { fetch, requests } = captureFetch((_, i) =>
++			i === 1
++				? decision(effortModel.id)
++				: jsonResponse(400, {
++						error: {
++							code: "unsupported_value",
++							param: "reasoning.effort",
++							message: "Unsupported value: 'high'. Supported values are: 'low' and 'medium'.",
++						},
++					}),
++		);
++		const result = await streamSimple(pickEffort(), context, {
++			apiKey: credential,
++			fetch,
++			reasoning: Effort.High,
++		}).result();
++		expect(result.stopReason).toBe("error");
++		expect(requests.map(r => r.url)).toEqual([base + "/auto", base + "/responses"]);
++		expect(result.copilotAutoEffort).toBeUndefined();
++	});
++	it("will not send a different tier changed by a payload hook", async () => {
++		const { fetch, requests } = captureFetch((_, i) => (i === 1 ? decision(effortModel.id) : responsesReply()));
++		const result = await streamSimple(pickEffort(), context, {
++			apiKey: credential,
++			fetch,
++			reasoning: Effort.High,
++			onPayload: payload => ({ ...(payload as object), reasoning: { effort: "low" } }),
++		}).result();
++		expect(result.stopReason).toBe("error");
++		expect(requests.map(r => r.url)).toEqual([base + "/auto"]);
++	});
++	it("rejects an out-of-range explicit level before making an API request", async () => {
++		const { fetch, requests } = captureFetch(() => decision());
++		await expect(
++			streamSimple(pickEffort(), context, { apiKey: credential, fetch, reasoning: Effort.XHigh }).result(),
++		).rejects.toThrow("low");
++		expect(requests).toHaveLength(0);
++	});
++	it("uses the native Messages effort on a supported adaptive Claude route", async () => {
++		const target = getBundledModel(provider, "claude-sonnet-5.5");
++		const selector = withCopilotAuto([
++			{
++				...target,
++				copilotAdvertisedReasoning: { api: "anthropic-messages", efforts: [Effort.High] },
++			},
++		]).find(isCopilotAuto)!;
++		const { fetch, requests } = captureFetch((_, i) =>
++			i === 1
++				? decision(target.id)
++				: sse([
++						{
++							type: "message_start",
++							message: {
++								id: "c",
++								type: "message",
++								role: "assistant",
++								content: [],
++								stop_reason: null,
++								usage: { input_tokens: 4, output_tokens: 0 },
++							},
++						},
++						{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
++						{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Claude fixture" } },
++						{ type: "content_block_stop", index: 0 },
++						{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } },
++						{ type: "message_stop" },
++					]),
++		);
++		const result = await streamSimple(selector, context, {
++			apiKey: credential,
++			fetch,
++			reasoning: Effort.High,
++		}).result();
++		expect(requests[1]?.body?.output_config).toMatchObject({ effort: "high" });
++		expect(requests[1]?.body?.model).toBe(target.id);
++		expect(result.stopReason).toBe("stop");
++		expect(result.copilotAutoEffort).toEqual({ requested: Effort.High, sent: true });
++	});
++});
+diff --git a/packages/catalog/src/model-thinking.ts b/packages/catalog/src/model-thinking.ts
+index a502c6c..8d8a008 100644
+--- a/packages/catalog/src/model-thinking.ts
++++ b/packages/catalog/src/model-thinking.ts
+@@ -81,6 +81,8 @@ export function clampThinkingLevelForModel<TApi extends Api>(
+ 
+ 	const served = resolveServedEffortForModel(model, requested);
+ 	if (served !== undefined) return served;
++	// Auto's displayed ladder is an exact request preference, never a floor or ceiling.
++	if (model.provider === "github-copilot" && model.id === "auto" && "copilotAuto" in model) return undefined;
+ 
+ 	if (requested === Effort.Persistent) {
+ 		const levels = getSupportedEfforts(model);
+diff --git a/packages/catalog/src/provider-models/cache-provider-id.ts b/packages/catalog/src/provider-models/cache-provider-id.ts
+index 04fcdcb..a4d60bd 100644
+--- a/packages/catalog/src/provider-models/cache-provider-id.ts
++++ b/packages/catalog/src/provider-models/cache-provider-id.ts
+@@ -360,7 +360,8 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
+ 			// another provider's routing — so version the namespace instead.
+ 			const baseUrl = options.baseUrl ?? PERSONAL_GITHUB_COPILOT_BASE_URL;
+ 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
+-			return `github-copilot:models-v2:${Bun.hash(scope).toString(36)}`;
++			// v3 retains the endpoint's exact advertised reasoning effort tiers.
++			return `github-copilot:models-v3:${Bun.hash(scope).toString(36)}`;
+ 		}
+ 		case "openrouter": {
+ 			// `pseudo-api` keeps pre-`api: "openrouter"` caches out. A keyed
+diff --git a/packages/catalog/src/provider-models/openai-compat.ts b/packages/catalog/src/provider-models/openai-compat.ts
+index d95d0ec..3ee90bf 100644
+--- a/packages/catalog/src/provider-models/openai-compat.ts
++++ b/packages/catalog/src/provider-models/openai-compat.ts
+@@ -5084,6 +5084,20 @@ function mapCopilotModel(
+ 					}),
+ 				...(completionsCompat && { compat: completionsCompat }),
+ 			};
++	const endpoints: unknown[] | undefined = Array.isArray(entry.supported_endpoints)
++		? entry.supported_endpoints
++		: undefined;
++	const effortEndpoint = api === "anthropic-messages" ? "/v1/messages" : "/responses";
++	if (
++		(api === "openai-responses" || api === "anthropic-messages") &&
++		discoveredEfforts.length > 0 &&
++		(!endpoints?.length || endpoints.includes(effortEndpoint))
++	) {
++		base.copilotAdvertisedReasoning = {
++			api: api === "anthropic-messages" ? "anthropic-messages" : "openai-responses",
++			efforts: discoveredEfforts,
++		};
++	}
+ 	if (advertisesReasoning) {
+ 		base.reasoning = true;
+ 	} else if (advertisesCapabilities && reference === undefined) {
+diff --git a/packages/catalog/src/types.ts b/packages/catalog/src/types.ts
+index fc2dce4..4cf4d8b 100644
+--- a/packages/catalog/src/types.ts
++++ b/packages/catalog/src/types.ts
+@@ -1897,6 +1897,8 @@ export interface Model<TApi extends Api = Api> {
+ 	providerType?: string;
+ 	baseUrl: string;
+ 	reasoning: boolean;
++	/** Exact effort tiers advertised by Copilot /models, scoped to its selected native API. */
++	copilotAdvertisedReasoning?: { api: "openai-responses" | "anthropic-messages"; efforts: readonly Effort[] };
+ 	/**
+ 	 * Local text counter resolved from the model identity or supplied
+ 	 * explicitly by a catalog/discovery source. Absent leaves local counting to
+diff --git a/packages/catalog/test/github-copilot-discovery.test.ts b/packages/catalog/test/github-copilot-discovery.test.ts
+index 16de6b9..bad7ef4 100644
+--- a/packages/catalog/test/github-copilot-discovery.test.ts
++++ b/packages/catalog/test/github-copilot-discovery.test.ts
+@@ -473,3 +473,31 @@ it("ignores adaptive_thinking outside anthropic-messages and preserves Copilot r
+ 		contextWindow: 500_000,
+ 	});
+ });
++
++it("retains only explicitly declared Copilot efforts on compatible endpoints including after a cache read", async () => {
++	await withTempDir(async dir => {
++		const entry = (id: string, endpoint: string, reasoning_effort: string[] | undefined) => ({
++			...row(id, 100_000, 8192),
++			supported_endpoints: [endpoint],
++			capabilities: { type: "chat", supports: { streaming: true, reasoning_effort } },
++		});
++		const options = {
++			...host(
++				entry("mai-code-2-flash", "/responses", ["low", "high"]),
++				entry("gpt-5.2", "/responses", undefined),
++				entry("gpt-4o", "/chat/completions", ["high"]),
++			),
++			cacheDbPath: path.join(dir, "models.db"),
++			modelsDev: { additiveOnly: true, fetch: async () => [], map: () => [] },
++		};
++		for (const strategy of ["online", "offline"] as const) {
++			const { models } = await resolveProviderModels(options, strategy);
++			expect(models.find(model => model.id === "mai-code-2-flash")?.copilotAdvertisedReasoning).toEqual({
++				api: "openai-responses",
++				efforts: [Effort.Low, Effort.High],
++			});
++			expect(models.find(model => model.id === "gpt-5.2")?.copilotAdvertisedReasoning).toBeUndefined();
++			expect(models.find(model => model.id === "gpt-4o")?.copilotAdvertisedReasoning).toBeUndefined();
++		}
++	});
++});
+diff --git a/packages/coding-agent/src/config/model-registry.ts b/packages/coding-agent/src/config/model-registry.ts
+index 8ac297b..fa72976 100644
+--- a/packages/coding-agent/src/config/model-registry.ts
++++ b/packages/coding-agent/src/config/model-registry.ts
+@@ -6,6 +6,7 @@ import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-reg
+ import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+ import { registerOAuthProvider, unregisterOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+ import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
++import { withCopilotAuto } from "@oh-my-pi/pi-ai/providers/github-copilot-auto";
+ import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
+ import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
+ import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
+@@ -835,7 +836,7 @@ export class ModelRegistry {
+ 			learned[index] = projected;
+ 		}
+ 		return this.#orderImplicitProvidersLast(
+-			this.#dropUnaddressableModels(applyCatalogMetrics(learned, this.#catalogMetrics)),
++			withCopilotAuto(this.#dropUnaddressableModels(applyCatalogMetrics(learned, this.#catalogMetrics))),
+ 		);
+ 	}
+ 
+diff --git a/packages/coding-agent/src/modes/controllers/selector-controller.ts b/packages/coding-agent/src/modes/controllers/selector-controller.ts
+index 59d4f03..67c1ffc 100644
+--- a/packages/coding-agent/src/modes/controllers/selector-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/selector-controller.ts
+@@ -162,6 +162,7 @@ import {
+ 	sessionSelectorFocus,
+ 	type SessionSelectorProps,
+ } from "../../ui/overlays/pickers/session-selector";
++import { isCopilotAuto } from "@oh-my-pi/pi-ai/providers/github-copilot-auto";
+ import { ThinkingSelector } from "../../ui/overlays/pickers/thinking-selector";
+ import { TreeSelector } from "../../ui/overlays/pickers/tree-selector";
+ import { PluginSelector } from "../../ui/overlays/plugins/selector";
+@@ -2958,7 +2959,12 @@ export class SelectorController {
+ 		const configured = viewed.configuredThinkingLevel();
+ 		this.#showInEditorArea(done =>
+ 			ThinkingSelector({
+-				current: configured === ThinkingLevel.Inherit ? ThinkingLevel.Off : configured,
++				current: isCopilotAuto(viewed.model)
++					? (configured ?? ThinkingLevel.Inherit)
++					: configured === ThinkingLevel.Inherit
++						? ThinkingLevel.Off
++						: configured,
++				model: viewed.model,
+ 				levels: viewed.getAvailableEffortSelectors(),
+ 				onSelect: level => {
+ 					done();
+diff --git a/packages/coding-agent/src/modes/view-model/overlays/model-picker.ts b/packages/coding-agent/src/modes/view-model/overlays/model-picker.ts
+index ce93511..d7caa07 100644
+--- a/packages/coding-agent/src/modes/view-model/overlays/model-picker.ts
++++ b/packages/coding-agent/src/modes/view-model/overlays/model-picker.ts
+@@ -3,7 +3,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
+ import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+ import { type KeyId } from "../../../config/keybindings/key-id";
+ import type { ModelSpeed } from "../../../config/service-tier";
+-import { AUTO_THINKING, canTurnThinkingOff } from "../../../thinking/levels";
++import { AUTO_THINKING, canTurnThinkingOff, copilotAutoThinkingSelectors } from "../../../thinking/levels";
+ import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
+ import type { PreferredModel } from "../../../session/retry-fallback-chains";
+ import type { ScopedModelItem } from "./model-hub";
+@@ -93,6 +93,8 @@ export interface ThinkingSlider {
+ 
+ /** `model`'s slider steps (auto, off where it can stop thinking, its efforts), frozen when it has no effort to pick. */
+ function thinkingSteps(model: Model): { steps: readonly ConfiguredThinkingLevel[]; disabled?: string } {
++	const copilot = copilotAutoThinkingSelectors(model);
++	if (copilot) return { steps: copilot };
+ 	const efforts = getSupportedEfforts(model);
+ 	if (efforts.length > 0) {
+ 		return {
+@@ -113,6 +115,9 @@ function thinkingStep(
+ 	steps: readonly ConfiguredThinkingLevel[],
+ 	level: ConfiguredThinkingLevel | undefined,
+ ): ConfiguredThinkingLevel {
++	if (steps.includes(ThinkingLevel.Inherit)) {
++		return level !== undefined && steps.includes(level) ? level : ThinkingLevel.Inherit;
++	}
+ 	const wanted =
+ 		level === undefined || level === ThinkingLevel.Inherit
+ 			? (model.thinking?.defaultLevel ?? ThinkingLevel.Off)
+diff --git a/packages/coding-agent/src/session/model-controls.ts b/packages/coding-agent/src/session/model-controls.ts
+index aaf646c..8d35cc6 100644
+--- a/packages/coding-agent/src/session/model-controls.ts
++++ b/packages/coding-agent/src/session/model-controls.ts
+@@ -12,6 +12,7 @@ import {
+ 	clearAnthropicFastModeFallback,
+ 	isAnthropicFastModeFallbackDisabled,
+ } from "@oh-my-pi/pi-ai/providers/anthropic-state";
++import { isCopilotAuto, isCopilotAutoEffort } from "@oh-my-pi/pi-ai/providers/github-copilot-auto";
+ import { isFireworksFastModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
+ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+ import { getSupportedEfforts, minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+@@ -51,6 +52,7 @@ import {
+ 	clampAutoThinkingEffort,
+ 	clampThinkingLevelToCeiling,
+ 	canTurnThinkingOff,
++	copilotAutoThinkingSelectors,
+ 	effortCeilingFor,
+ 	modelSupportsEffortCeiling,
+ 	resolveProvisionalAutoLevel,
+@@ -247,6 +249,7 @@ export class ModelControls {
+ 	 * survives a revive; `auto` still clamps its provisional level to the ceiling.
+ 	 */
+ 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
++		if (isCopilotAuto(this.#model) && !isCopilotAutoEffort(level)) level = undefined;
+ 		this.#autoThinking = level === AUTO_THINKING;
+ 		this.#autoResolvedLevel = undefined;
+ 		this.#thinkingLevel =
+@@ -294,6 +297,7 @@ export class ModelControls {
+ 			throw new Error(`No API key for ${model.provider}/${model.id}`);
+ 		}
+ 
++		const previousModel = this.#model;
+ 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
+ 
+ 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
+@@ -315,7 +319,7 @@ export class ModelControls {
+ 		}
+ 		this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
+ 
+-		this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
++		this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel, false, previousModel);
+ 		await this.#host.reconcileHead();
+ 		return { switched: true };
+ 	}
+@@ -339,6 +343,7 @@ export class ModelControls {
+ 		}
+ 
+ 		// A caller that loaded the metadata ahead of time (auto-prewalk, while its judge ran) skips the second probe.
++		const previousModel = this.#model;
+ 		const targetModel = options?.metadataResolved
+ 			? model
+ 			: await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
+@@ -379,7 +384,7 @@ export class ModelControls {
+ 				if (applyCeiling) this.setThinkingLevelWithinCeiling(thinkingLevel);
+ 				else this.setThinkingLevel(thinkingLevel);
+ 			} else {
+-				this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel, applyCeiling);
++				this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel, applyCeiling, previousModel);
+ 			}
+ 			if (speed) this.setModelSpeed(speed);
+ 		}
+@@ -558,7 +563,11 @@ export class ModelControls {
+ 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(nextModel));
+ 		this.#host.settings.getStorage()?.recordModelUsage(`${nextModel.provider}/${nextModel.id}`);
+ 		// Re-apply the current thinking level (or auto) for the newly selected model
+-		this.#reapplyThinkingLevel();
++		this.#reapplyThinkingLevel(
++			isCopilotAuto(currentModel) ? nextModel.thinking?.defaultLevel : undefined,
++			false,
++			currentModel,
++		);
+ 		await this.#host.reconcileHead();
+ 
+ 		return { model: nextModel, thinkingLevel: this.thinkingLevel, isScoped: false };
+@@ -669,6 +678,7 @@ export class ModelControls {
+ 	}
+ 
+ 	#setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean, applyCeiling: boolean): void {
++		if (isCopilotAuto(this.#model) && !isCopilotAutoEffort(level)) level = undefined;
+ 		if (level === AUTO_THINKING) {
+ 			const provisional = clampThinkingLevelToCeiling(
+ 				this.#model,
+@@ -713,7 +723,7 @@ export class ModelControls {
+ 
+ 		if (isChanging) {
+ 			this.#host.sessionManager.appendThinkingLevelChange(effectiveLevel, effectiveLevel);
+-			if (persist && effectiveLevel !== undefined && effectiveLevel !== ThinkingLevel.Off) {
++			if (persist && !isCopilotAuto(model) && effectiveLevel !== undefined && effectiveLevel !== ThinkingLevel.Off) {
+ 				cfgDefaultThinkingLevel.set(this.#host.settings, effectiveLevel);
+ 			}
+ 			this.#host.emit({ type: "thinking_level_changed", thinkingLevel: effectiveLevel });
+@@ -727,10 +737,14 @@ export class ModelControls {
+ 	 * `fallback` (the new model's own default) applies only when no level is set;
+ 	 * `applyCeiling` keeps automatic model switches within the session effort ceiling.
+ 	 */
+-	#reapplyThinkingLevel(fallback?: ThinkingLevel, applyCeiling: boolean = false): void {
+-		const level = this.#autoThinking
+-			? AUTO_THINKING
+-			: automaticThinkingLevel(this.#model, this.#thinkingLevel ?? fallback);
++	#reapplyThinkingLevel(fallback?: ThinkingLevel, applyCeiling: boolean = false, previousModel = this.#model): void {
++		// A fixed model's chosen/default effort is not an opt-in to Copilot Auto's override.
++		const crossesCopilotAuto = isCopilotAuto(previousModel) !== isCopilotAuto(this.#model);
++		const level = crossesCopilotAuto
++			? fallback
++			: this.#autoThinking
++				? AUTO_THINKING
++				: automaticThinkingLevel(this.#model, this.#thinkingLevel ?? fallback);
+ 		if (applyCeiling) this.setThinkingLevelWithinCeiling(level);
+ 		else this.setThinkingLevel(level);
+ 	}
+@@ -741,6 +755,8 @@ export class ModelControls {
+ 	 */
+ 	getAvailableEffortSelectors(): ConfiguredThinkingLevel[] {
+ 		if (!this.#model?.reasoning) return [];
++		const copilot = copilotAutoThinkingSelectors(this.#model);
++		if (copilot) return copilot;
+ 		const efforts = this.getAvailableThinkingLevels();
+ 		return canTurnThinkingOff(this.#model)
+ 			? [ThinkingLevel.Off, AUTO_THINKING, ...efforts]
+@@ -755,7 +771,11 @@ export class ModelControls {
+ 		const levels = this.getAvailableEffortSelectors();
+ 		if (levels.length === 0) return undefined;
+ 		const configured = this.configuredThinkingLevel();
+-		const currentLevel = configured === ThinkingLevel.Inherit ? ThinkingLevel.Off : configured;
++		const currentLevel = isCopilotAuto(this.#model)
++			? (configured ?? ThinkingLevel.Inherit)
++			: configured === ThinkingLevel.Inherit
++				? ThinkingLevel.Off
++				: configured;
+ 		const currentIndex = currentLevel ? levels.indexOf(currentLevel) : -1;
+ 		const nextIndex = (currentIndex + 1) % levels.length;
+ 		const nextLevel = levels[nextIndex];
+diff --git a/packages/coding-agent/src/session/transcript/transcript-render-helpers.ts b/packages/coding-agent/src/session/transcript/transcript-render-helpers.ts
+index 925489e..ff71826 100644
+--- a/packages/coding-agent/src/session/transcript/transcript-render-helpers.ts
++++ b/packages/coding-agent/src/session/transcript/transcript-render-helpers.ts
+@@ -46,6 +46,26 @@ export function assistantHasVisibleContent(message: AssistantAgentMessage): bool
+ 	);
+ }
+ 
++/** Safe model ID to show below a visible, completed Copilot Auto reply. */
++export function visibleCopilotAutoSelection(message: AssistantMessage): string | undefined {
++	const id = message.copilotAutoSelectedModel;
++	if (
++		message.provider !== "github-copilot" ||
++		typeof id !== "string" ||
++		id === "auto" ||
++		!/^[\w.:-]{1,160}$/.test(id) ||
++		message.stopReason === "error" ||
++		message.stopReason === "aborted" ||
++		message.retryRecovery
++	)
++		return undefined;
++	return message.content.some(
++		block => block.type === "image" || (block.type === "text" && canonicalizeMessage(block.text) !== ""),
++	)
++		? id
++		: undefined;
++}
++
+ /**
+  * Split mixed assistant turns into visible text before tool execution and
+  * visible text segments that must render immediately after the preceding tool.
+@@ -103,8 +123,21 @@ export function splitAssistantMessageToolTimeline(message: AssistantAgentMessage
+ 		return { beforeTools: message, afterToolCalls, contentOffsets, hasToolCalls: false };
+ 	}
+ 
++	const first = displaySegment(beforeTools);
++	if (message.copilotAutoSelectedModel !== undefined) {
++		// The footer belongs only under the last visible part of this one reply.
++		const segments = [first, ...afterToolCalls.values()];
++		const last =
++			visibleCopilotAutoSelection(message) === undefined
++				? undefined
++				: segments.findLast(segment => visibleCopilotAutoSelection(segment) !== undefined);
++		for (const segment of segments) {
++			if (segment !== last) delete segment.copilotAutoSelectedModel;
++		}
++	}
++
+ 	return {
+-		beforeTools: displaySegment(beforeTools),
++		beforeTools: first,
+ 		afterToolCalls,
+ 		contentOffsets,
+ 		hasToolCalls: true,
+diff --git a/packages/coding-agent/src/slash-commands/builtin-completions.ts b/packages/coding-agent/src/slash-commands/builtin-completions.ts
+index ae010af..74b3f02 100644
+--- a/packages/coding-agent/src/slash-commands/builtin-completions.ts
++++ b/packages/coding-agent/src/slash-commands/builtin-completions.ts
+@@ -65,17 +65,19 @@ export function buildEffortArgumentCompletions(
+ 		const lower = argumentPrefix.toLowerCase();
+ 		const session = runtime.ctx.viewSession;
+ 		const current = session.configuredThinkingLevel();
+-		const matches = session
+-			.getAvailableEffortSelectors()
+-			.filter(level => level.startsWith(lower))
+-			.map(level => {
+-				const { description } = getConfiguredThinkingLevelMetadata(level);
+-				return {
+-					value: `${level} `,
+-					label: level,
+-					description: level === current ? `${description} (current)` : description,
+-				};
+-			});
++		const matches = session.getAvailableEffortSelectors().flatMap(level => {
++			const meta = getConfiguredThinkingLevelMetadata(level, session.model);
++			const name = meta.label === "default" ? "default" : level;
++			return name.startsWith(lower)
++				? [
++						{
++							value: `${name} `,
++							label: name,
++							description: level === current ? `${meta.description} (current)` : meta.description,
++						},
++					]
++				: [];
++		});
+ 		return matches.length > 0 ? matches : null;
+ 	};
+ }
+@@ -103,7 +105,13 @@ export function buildDoseArgumentCompletions(
+ export function buildEffortInlineHint(runtime: TuiSlashCommandRuntime): (argumentText: string) => string | null {
+ 	return argumentText =>
+ 		buildSubcommandInlineHint(
+-			runtime.ctx.viewSession.getAvailableEffortSelectors().map(name => ({ name, description: "" })),
++			runtime.ctx.viewSession.getAvailableEffortSelectors().map(level => ({
++				name:
++					getConfiguredThinkingLevelMetadata(level, runtime.ctx.viewSession.model).label === "default"
++						? "default"
++						: level,
++				description: "",
++			})),
+ 		)(argumentText);
+ }
+ 
+diff --git a/packages/coding-agent/src/slash-commands/builtin-modes.ts b/packages/coding-agent/src/slash-commands/builtin-modes.ts
+index 34fcf6b..f170885 100644
+--- a/packages/coding-agent/src/slash-commands/builtin-modes.ts
++++ b/packages/coding-agent/src/slash-commands/builtin-modes.ts
+@@ -1,1096 +1,1100 @@
+-import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
+-import { feedback } from "../modes/view-model/chrome/status-notice";
+-import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
+-import * as path from "node:path";
+-import type { Api, Model } from "@oh-my-pi/pi-ai";
+-import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
+-import { hasKnownNativeToolCalls } from "@oh-my-pi/pi-catalog/compat/native-tool-calls";
+-import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
+-import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
+-import {
+-	formatModelString,
+-	getModelMatchPreferences,
+-	type ResolveCliModelResult,
+-	resolveCliModel,
+-	splitCliModelSpeed,
+-} from "../config/model-resolver";
+-import {
+-	MODEL_SPEED_TIERS,
+-	type ModelSpeed,
+-	modelSpeedError,
+-	realizesServiceTierSetting,
+-} from "../config/service-tier";
+-import type { Settings } from "../config/settings";
+-import {
+-	applyModelPreset,
+-	deleteModelPreset,
+-	findActiveModelPreset,
+-	formatModelPresetSwitch,
+-	getModelPresetNames,
+-	isValidModelPresetName,
+-	type ModelPresetSession,
+-	saveSessionModelPreset,
+-} from "../config/model-presets";
+-import { describeLoopCondition } from "../modes/loop-condition";
+-import { describeLoopLimitRuntime } from "../modes/loop-limit";
+-import type { InteractiveModeContext } from "../modes/types";
+-import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
+-import type { AgentSession } from "../session/agent-session";
+-import { isLocalAgentSession } from "../session/agent-session-handle";
+-import { modelMentionSelector } from "../session/model-mention-syntax";
+-import { describePreferredModel } from "../session/retry-fallback-reason";
+-import type { SamplingParameter } from "../session/session-entries";
+-import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
+-import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
+-import { dosePresets, formatDoses, parseDoses } from "./helpers/dose";
+-import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
+-import { parseSubcommand, usage } from "./helpers/parse";
+-import { handleSecurityCommand } from "./helpers/security";
+-import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
+-import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
+-import type {
+-	GoalCommandResult,
+-	SlashCommandResult,
+-	SlashCommandRuntime,
+-	SlashCommandSpec,
+-	TuiSlashCommandRuntime,
+-} from "./types";
+-import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
+-import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
+-import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
+-import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
+-import { cfgExtendedContext } from "../session/context-settings";
+-import { cfgGoalEnabled } from "../goals/settings";
+-import { cfgPlanEnabled } from "../plan-mode/settings";
+-import { formatKeyHint } from "../ui/keys/hints";
+-
+-/**
+- * Resolve a `/model` / `/switch` / `/prewalk` selector the way `omp bench` and
+- * `--model` do: exact `provider/id`, fuzzy ids (`opus`), role aliases (`@smol`,
+- * `smol`), and `:level` thinking suffixes. A leading `^` (the composer's model
+- * mention completion) is accepted. Unqualified selectors prefer the session's
+- * `--models` scope, else the authenticated set, before the full catalog.
+- */
+-function resolveSessionModelSelector(
+-	selector: string,
+-	session: AgentSession,
+-	settings: Settings,
+-): ResolveCliModelResult {
+-	const scoped = session.scopedModels.map(entry => entry.model);
+-	return resolveCliModel({
+-		cliModel: modelMentionSelector(selector),
+-		modelRegistry: session.modelRegistry,
+-		availableModels: scoped.length > 0 ? scoped : undefined,
+-		settings,
+-		preferences: getModelMatchPreferences(settings),
+-	});
+-}
+-
+-/** A `/model` or `/switch` selection: the resolved model plus its `:<speed>` suffix, if any. */
+-type ModelSwitch = ResolveCliModelResult & { speed?: ModelSpeed };
+-
+-/** Resolve a `/model` / `/switch` selector, splitting a `:<speed>` suffix off it as `--model` does (`opus:high:fast`). */
+-function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): ModelSwitch {
+-	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), () => session.modelRegistry.getAll());
+-	return { ...resolveSessionModelSelector(base, session, settings), speed };
+-}
+-
+-/** TUI `/model <selector>` and `/switch <selector>`: a session-only switch, like a pick in either picker. */
+-async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
+-	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.session, ctx.settings);
+-	if (!model) {
+-		ctx.showError(`Unknown model: ${selector}`);
+-		return;
+-	}
+-	const speedError = speed && modelSpeedError(model, speed);
+-	if (speedError) {
+-		ctx.showError(speedError);
+-		return;
+-	}
+-	if (warning) ctx.showStatus(warning);
+-	await ctx.switchSessionModel(model, thinkingLevel, speed);
+-}
+-
+-type ResolvedModel = { model: Model<Api>; thinkingLevel: ResolveCliModelResult["thinkingLevel"] };
+-
+-/** Resolve a `/prewalk` selector to a model with configured auth, or the reason it cannot be used. */
+-function resolveAuthedModel(selector: string, runtime: SlashCommandRuntime): ResolvedModel | string {
+-	const { model, thinkingLevel, error } = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
+-	if (error || !model) return error ?? `Model "${selector}" not found`;
+-	if (!runtime.session.modelRegistry.hasConfiguredAuth(model)) return `No API key for ${model.provider}/${model.id}`;
+-	return { model, thinkingLevel };
+-}
+-
+-async function outputCurrentModel(runtime: SlashCommandRuntime): Promise<void> {
+-	const model = runtime.session.model;
+-	if (!model) return runtime.output("No model is currently selected.");
+-	const preferred = runtime.session.preferredModel;
+-	const standIn = preferred ? `\n${describePreferredModel(preferred, Date.now())}.` : "";
+-	await runtime.output(`Current model: ${model.provider}/${model.id}${standIn}`);
+-}
+-
+-/** Apply a model change, report it, and notify the host; failures are reported as `<failure>: <error>`. */
+-async function changeModel(
+-	runtime: SlashCommandRuntime,
+-	failure: string,
+-	apply: () => Promise<string>,
+-): Promise<SlashCommandResult> {
+-	try {
+-		await runtime.output(await apply());
+-		await runtime.notifyTitleChanged?.();
+-		await runtime.notifyConfigChanged?.();
+-	} catch (err) {
+-		return usage(`${failure}: ${errorMessage(err)}`, runtime);
+-	}
+-}
+-
+-function modelAutocompleteDescription(runtime: TuiSlashCommandRuntime): string {
+-	const model = runtime.ctx.viewSession.model;
+-	return model ? `Model: ${model.provider}/${model.id}` : "Model: none selected";
+-}
+-
+-const PLAN_YOLO_REFUSAL = "Plan mode is unavailable in a --plan-yolo session.";
+-
+-/**
+- * Why a text-mode host cannot enter plan mode now, or `undefined` when it can.
+- *
+- * @param session the session that would enter plan mode
+- * @returns the refusal shown to the user, if any
+- */
+-function planModeRefusal(
+-	session: Pick<AgentSession, "settings" | "restrictToolNames" | "getGoalModeState" | "planYoloConfigured">,
+-): string | undefined {
+-	if (!cfgPlanEnabled.get(session.settings)) return "Plan mode is disabled. Enable it in settings (plan.enabled).";
+-	// `--plan-yolo` approves its own plan; explicit plan mode would lose its approval to it.
+-	if (session.planYoloConfigured) return PLAN_YOLO_REFUSAL;
+-	// Plan mode ends with `propose`, which a --no-tools session does not register.
+-	if (session.restrictToolNames) return "Plan mode is unavailable in a --no-tools session.";
+-	if (session.getGoalModeState()) return "Exit goal mode first.";
+-	return undefined;
+-}
+-
+-/** TUI handler for a mode command that takes its whole draft as the mode's prompt. */
+-function draftModeHandler(
+-	run: (
+-		ctx: InteractiveModeContext,
+-		prompt: string | undefined,
+-		input: TuiSlashCommandRuntime["input"],
+-	) => Promise<boolean>,
+-): SlashCommandSpec["handleTui"] {
+-	return (command, runtime) =>
+-		runWithDetachedDraft(command, runtime, () => {
+-			const input = runtime.input;
+-			const richText = stripDraftPrefix(input?.richText, command.text.length - command.args.length);
+-			return run(runtime.ctx, command.args || undefined, input && { ...input, richText });
+-		});
+-}
+-
+-/** Whether the session runs on the Ultrafast tier (`ultra`) or on Fast without Ultrafast, as `/fast` and `/ultrafast` report it. */
+-function speedTierEnabled(
+-	session: { isUltrafastModeEnabled(): boolean; isFastModeEnabled(): boolean },
+-	ultra: boolean,
+-): boolean {
+-	return ultra ? session.isUltrafastModeEnabled() : !session.isUltrafastModeEnabled() && session.isFastModeEnabled();
+-}
+-
+-const completeToggle = buildArgumentCompletions(subcommands({ on: "Enable this mode", off: "Disable this mode" }));
+-
+-/** Fast and Ultrafast toggle their own tier; the legacy `/fast ultra` always enables Ultrafast. */
+-function speedToggle(name: "fast" | "ultrafast", description: string): SlashCommandSpec {
+-	const label = name === "ultrafast" ? "Ultrafast" : "Fast";
+-	return {
+-		name,
+-		inline: true,
+-		inlineArgumentCompleter: () => completeToggle,
+-		icon: name === "ultrafast" ? "rocket" : "fast",
+-		description,
+-		allowArgs: true,
+-		getTuiAutocompleteDescription: runtime => {
+-			const session = runtime.ctx.viewSession;
+-			if (session.model && !realizesServiceTierSetting(MODEL_SPEED_TIERS[name], session.model)) {
+-				return `${label}: unavailable for ${session.model.id}`;
+-			}
+-			if (!isLocalAgentSession(session)) return description;
+-			return `${label}: ${speedTierEnabled(session, name === "ultrafast") ? "on" : "off"}`;
+-		},
+-		...replyHandlers(
+-			`Usage: /${name} [on|off]\nCheck status with /session info.`,
+-			(args, session) => {
+-				const arg = args.toLowerCase();
+-				const legacyUltra = name === "fast" && arg === "ultra";
+-				const ultra = name === "ultrafast" || legacyUltra;
+-				const tier = legacyUltra ? "Ultrafast" : label;
+-				const model = session.model;
+-				const enabled = speedTierEnabled(session, ultra);
+-				const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
+-				if (enable === undefined) return undefined;
+-				const applied = ultra
+-					? (!enable && (!model || serviceTierFamily(model) !== "openai")) || session.setUltrafastMode(enable)
+-					: session.setFastMode(enable);
+-				if (!applied) {
+-					let error = `${tier} is unavailable for ${model?.id ?? "the current model"}.`;
+-					if (ultra && model && realizesServiceTierSetting("priority", model)) {
+-						error += session.isFastModeActive() ? " Fast is already on." : " Use /fast on.";
+-					}
+-					return { error };
+-				}
+-				if (ultra && enable && model && session.effectiveServiceTier(model) === "priority") {
+-					return { result: `Ultrafast is unavailable on ${model.id}; fell back to Fast.` };
+-				}
+-				return `${tier} mode ${enable ? "enabled" : "disabled"}.`;
+-			},
+-			feedback.state,
+-		),
+-	};
+-}
+-
+-/**
+- * `/slow [on|off]` for the active model: the `flex` service tier on
+- * OpenAI/Google, subscription low priority (`providers.anthropic.slowMode`
+- * `auto`/`off`) on Anthropic. Bare invocation toggles.
+- */
+-function runSlowCommand(args: string, session: AgentSession): string | undefined {
+-	const enable = toggleTarget(args.toLowerCase(), session.isSlowModeEnabled());
+-	if (enable === undefined) return undefined;
+-	const anthropic = session.model?.provider === "anthropic";
+-	if (!session.setSlowMode(enable)) {
+-		return "The current model has no slow mode: /slow uses the flex tier on OpenAI/Google models and low priority on Anthropic subscriptions.";
+-	}
+-	if (!session.isSlowModeEnabled()) {
+-		return anthropic
+-			? "Slow mode off: at your Claude usage limit, requests may get a short wrap-up allowance, then wait for the limit to reset."
+-			: "Slow mode off.";
+-	}
+-	if (!anthropic) return "Slow mode on: requests use the flex tier (lower cost, higher latency).";
+-	const resetsAtSec = session.getAnthropicSlowModeLane()?.activeResetsAtSec();
+-	return resetsAtSec !== undefined
+-		? `Slow mode on: continuing at low priority until your limit resets at ${formatSlowModeResetClock(resetsAtSec)}. Your weekly limit still applies, and responses may pause while waiting for spare capacity.`
+-		: "Slow mode on: when your Claude subscription hits its session limit and Anthropic offers low priority, requests switch to it after any wrap-up allowance.";
+-}
+-
+-/** Tools the ratchet loop needs: the eval kernel hosts `ratchet()`, `task` runs its analyzer. */
+-const RATCHET_REQUIRED_TOOLS = ["eval", "task"] as const;
+-
+-/**
+- * Arm `/ratchet`: enable the ratchet prelude for this session (override, never persisted) and
+- * render the kickoff prompt carrying the user's request as data.
+- */
+-function prepareRatchet(session: AgentSession, request: string): { kickoff: string } | { error: string } {
+-	const tools = session.getEnabledToolNames();
+-	const missing = RATCHET_REQUIRED_TOOLS.filter(tool => !tools.includes(tool));
+-	if (missing.length > 0) return { error: `/ratchet needs the ${missing.join(" and ")} tool active.` };
+-	const previous = cfgRatchetEnabled.get(session.settings);
+-	if (!previous) cfgRatchetEnabled.override(session.settings, true);
+-	if (!session.getEvalPreludes().some(definition => definition.name === "ratchet")) {
+-		if (!previous) cfgRatchetEnabled.override(session.settings, previous);
+-		return { error: "The ratchet eval prelude is unavailable in this session." };
+-	}
+-	return { kickoff: prompt.render(ratchetKickoffPrompt, { request: request.trim() || undefined, tools }).trim() };
+-}
+-
+-function shortDetail(value: string, limit = 48): string {
+-	const singleLine = value.replace(/\s+/g, " ").trim();
+-	return singleLine.length <= limit ? singleLine : `${singleLine.slice(0, limit - 1)}…`;
+-}
+-
+-const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+-const SAMPLING_PARAMETERS = [
+-	{
+-		name: "temperature",
+-		key: "temperature",
+-		description: "有限的非负数",
+-		accepts: value => Number.isFinite(value) && value >= 0,
+-	},
+-	{ name: "top_p", key: "topP", description: "0 到 1 之间的数", accepts: value => value >= 0 && value <= 1 },
+-	{
+-		name: "top_k",
+-		key: "topK",
+-		description: "非负整数",
+-		accepts: value => Number.isSafeInteger(value) && value >= 0,
+-	},
+-] satisfies ReadonlyArray<{
+-	name: string;
+-	key: SamplingParameter;
+-	description: string;
+-	accepts: (value: number) => boolean;
+-}>;
+-
+-export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
+-	{
+-		name: "security",
+-		icon: "shield",
+-		description: "规划、运行、检查、导入和对比 OMP 原生安全扫描",
+-		allowArgs: true,
+-		acpInputHint: "<plan|scan|status|cancel|scans|show|import|export|validate|compare|disposition>",
+-		subcommands: subcommands({
+-			plan: "Create an immutable security scan plan",
+-			scan: "Start a planned or newly planned native scan",
+-			status: "Show native scan operation status",
+-			cancel: "Cancel a running native scan",
+-			scans: "List stored project security scans",
+-			show: "Render a scan or security:// resource",
+-			import: "Import SARIF or a Codex Security bundle",
+-			export: "Export a canonical bundle, SARIF, or report",
+-			validate: "Validate one finding with OMP-native tools",
+-			compare: "Compare finding lineage across two scans",
+-			disposition: "Set a finding disposition with rationale",
+-		}),
+-		handle: handleSecurityCommand,
+-	},
+-	{
+-		name: "settings",
+-		inline: true,
+-		icon: "settings",
+-		description: "打开设置菜单",
+-		handleTui: thenClear(ctx => ctx.showSettingsSelector()),
+-	},
+-	{
+-		name: "setup",
+-		aliases: ["providers"],
+-		icon: "gear",
+-		description: "打开提供商设置",
+-		allowArgs: true,
+-		subcommands: subcommands({
+-			providers: "配置登录和网络搜索提供商",
+-		}),
+-		handleTui: thenClear(async (ctx, command) => {
+-			const args = command.args.trim().toLowerCase();
+-			if (args === "" || args === "providers") await ctx.showProviderSetup();
+-			else ctx.showWarning(`Usage: /${command.name} [providers]`);
+-		}),
+-	},
+-	{
+-		name: "plan",
+-		icon: "plan",
+-		description: "切换计划模式（agent 先规划再执行）",
+-		inlineHint: "[prompt]",
+-		acpInputHint: "[on|off|prompt]",
+-		hostFeature: "plan",
+-		allowArgs: true,
+-		getTuiAutocompleteDescription: runtime => {
+-			if (!cfgPlanEnabled.get(runtime.ctx.settings)) return "Plan: disabled in settings";
+-			if (runtime.ctx.planModeEnabled) {
+-				const planFile = runtime.ctx.planModePlanFilePath;
+-				return `Plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
+-			}
+-			if (runtime.ctx.vibeModeEnabled) return "Plan: blocked by vibe mode";
+-			if (runtime.ctx.preciseModeEnabled) return "Plan: blocked by precise mode";
+-			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Plan: blocked by goal mode";
+-			return "Plan: off";
+-		},
+-		handle: async (command, runtime) => {
+-			const { session, setPlanMode } = runtime;
+-			if (!setPlanMode) return usage("Plan mode is not available in this mode.", runtime);
+-
+-			// `on` and `off` set the mode, so a repeated request never flips it back; a bare `/plan` toggles.
+-			const args = command.args.trim();
+-			const verb = args.toLowerCase();
+-			const planning = session.getPlanModeState()?.enabled === true;
+-			let enable = true;
+-			if (verb === "off") enable = false;
+-			else if (args === "") enable = !planning;
+-
+-			// Entering checks what the TUI checks; leaving works unless `--plan-yolo` owns the plan mode.
+-			if (enable && !planning) {
+-				const refusal = planModeRefusal(session);
+-				if (refusal) return usage(refusal, runtime);
+-				await setPlanMode(true);
+-			} else if (!enable && planning) {
+-				// `--plan-yolo` leaves plan mode on its own approval and restores the tools it saved.
+-				if (session.planYoloConfigured) return usage(PLAN_YOLO_REFUSAL, runtime);
+-				await setPlanMode(false);
+-			}
+-
+-			// `/plan <task>` plans that task once plan mode is on.
+-			if (args !== "" && verb !== "on" && verb !== "off") return { prompt: args };
+-			await runtime.output(enable ? "Plan mode on." : "Plan mode off.");
+-		},
+-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input)),
+-	},
+-	{
+-		name: "plan-review",
+-		icon: "plan",
+-		description: "重新打开最近计划的审查（仅计划模式）",
+-		getTuiAutocompleteDescription: runtime =>
+-			runtime.ctx.planModeEnabled ? "Plan review: available" : "Plan review: plan mode inactive",
+-		handleTui: thenClear(ctx => ctx.openPlanReview()),
+-	},
+-	{
+-		name: "vibe",
+-		icon: "wave",
+-		description: "切换 Vibe 模式（持久快速工作会话；只读工具集）",
+-		inlineHint: "[prompt]",
+-		allowArgs: true,
+-		getTuiAutocompleteDescription: runtime => {
+-			if (runtime.ctx.vibeModeEnabled) return "Vibe: on";
+-			if (runtime.ctx.planModeEnabled) return "Vibe: blocked by plan mode";
+-			if (runtime.ctx.preciseModeEnabled) return "Vibe: blocked by precise mode";
+-			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Vibe: blocked by goal mode";
+-			return "Vibe: off";
+-		},
+-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleVibeModeCommand(prompt, input)),
+-	},
+-	{
+-		name: "precise",
+-		icon: "precise",
+-		description: "切换精确模式（Jev 检测到省略步骤时自动继续）",
+-		inlineHint: "[prompt]",
+-		allowArgs: true,
+-		getTuiAutocompleteDescription: runtime => {
+-			if (runtime.ctx.preciseModeEnabled) return "Precise: on";
+-			if (runtime.ctx.planModeEnabled) return "Precise: blocked by plan mode";
+-			if (runtime.ctx.vibeModeEnabled) return "Precise: blocked by vibe mode";
+-			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Precise: blocked by goal mode";
+-			return "Precise: off";
+-		},
+-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePreciseModeCommand(prompt, input)),
+-	},
+-	{
+-		name: "goal",
+-		icon: "goal",
+-		description: "切换目标模式（持久自主目标）",
+-		subcommands: subcommands({
+-			set: ["设置或替换目标", "<objective>"],
+-			show: "显示当前目标详情",
+-			pause: "暂停当前目标",
+-			resume: "恢复已暂停的目标",
+-			drop: "放弃当前目标",
+-			budget: ["调整 Token 预算", "<N|off>"],
+-		}),
+-		inlineHint: "[objective]",
+-		allowArgs: true,
+-		hostFeature: "goal",
+-		getTuiAutocompleteDescription: runtime => {
+-			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
+-			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
+-			if (runtime.ctx.vibeModeEnabled) return "Goal: blocked by vibe mode";
+-			if (runtime.ctx.preciseModeEnabled) return "Goal: blocked by precise mode";
+-			const state = runtime.ctx.session.getGoalModeState();
+-			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
+-		},
+-		// Hosts with a goal controller (RPC) own the goal; the handler reports and forwards the first turn's prompt.
+-		handle: async (command, runtime) => {
+-			if (!runtime.runGoalCommand) return usage("Goal mode is not available in this mode.", runtime);
+-			let result: GoalCommandResult;
+-			try {
+-				result = await runtime.runGoalCommand(command.args);
+-			} catch (error) {
+-				return usage(errorMessage(error), runtime);
+-			}
+-			if (result.message) await runtime.output(result.message);
+-			if (result.prompt) return { prompt: result.prompt };
+-		},
+-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGoalModeCommand(prompt, input)),
+-	},
+-	{
+-		name: "guided-goal",
+-		icon: "compass",
+-		description: "让代理在聊天中采访你，然后设置目标模式",
+-		inlineHint: "[rough objective]",
+-		allowArgs: true,
+-		hostFeature: "goal",
+-		// The host exposes the goal tool; the kickoff then runs as the prompt, as `/ratchet` does.
+-		handle: async (command, runtime) => {
+-			if (!runtime.startGuidedGoal) return usage("Goal mode is not available in this mode.", runtime);
+-			try {
+-				return { prompt: await runtime.startGuidedGoal(command.args) };
+-			} catch (error) {
+-				return usage(errorMessage(error), runtime);
+-			}
+-		},
+-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGuidedGoalCommand(prompt, input)),
+-	},
+-	{
+-		name: "loop",
+-		icon: "loop",
+-		get description() {
+-			return `Toggle loop mode. While enabled, the next prompt you send re-submits after every yield. Bound it with a count/duration, or gate it with \`--until '<cmd>'\` / \`--while '<cmd>'\` — the command's exit status decides whether the next iteration runs. ${formatKeyHint("escape")} suspends the ongoing loop. While a loop runs, typed messages steer it once; /loop <prompt> replaces its prompt and a bare /loop disables it.`;
+-		},
+-		acpDescription:
+-			"Toggle loop mode: re-send the next prompt after every yield, bounded by a count or duration or gated by a --while/--until command. Abort pauses the loop; /loop off ends it.",
+-		inlineHint: "[count|duration] [--while|--until '<cmd>'] [prompt]",
+-		acpInputHint: "[off] [count|duration] [--while|--until '<cmd>'] [prompt]",
+-		hostFeature: "loop",
+-		allowArgs: true,
+-		getTuiAutocompleteDescription: runtime => {
+-			if (!runtime.ctx.loopModeEnabled) return "Loop: off";
+-			if (runtime.ctx.loopModePaused) return "Loop: paused";
+-			const bounds = [
+-				runtime.ctx.loopLimit ? describeLoopLimitRuntime(runtime.ctx.loopLimit) : undefined,
+-				runtime.ctx.loopCondition ? describeLoopCondition(runtime.ctx.loopCondition) : undefined,
+-			].filter((part): part is string => part !== undefined);
+-			if (bounds.length > 0) return `Loop: on (${bounds.join(", ")})`;
+-			if (runtime.ctx.loopPrompt) return "Loop: on (repeating prompt)";
+-			return "Loop: on (waiting for next prompt)";
+-		},
+-		// Hosts that run loops (RPC) own their state; the handler only reports and forwards the first prompt.
+-		handle: async (command, runtime) => {
+-			if (!runtime.runLoopCommand) return usage("Loop mode is not available in this mode.", runtime);
+-			const result = runtime.runLoopCommand(command.args);
+-			if ("error" in result) return usage(result.error, runtime);
+-			if (result.message) await runtime.output(result.message);
+-			if (result.prompt) return { prompt: result.prompt };
+-		},
+-		handleTui: async (command, runtime) => {
+-			const prompt = await runtime.ctx.handleLoopCommand(command.args);
+-			clearSubmittedText(runtime);
+-			// Surface any inline prompt so the dispatcher returns it and the normal
+-			// submit flow runs the first loop iteration (recording it as the loop prompt).
+-			if (prompt) return { prompt };
+-		},
+-	},
+-	{
+-		name: "queue",
+-		icon: "inbox",
+-		description: "排队一条消息，在 agent 让出回合后发送",
+-		inlineHint: "<message>",
+-		allowArgs: true,
+-		handleTui: async (command, runtime) => {
+-			await runtime.ctx.handleQueueCommand(
+-				command.args,
+-				runtime.draftDetached ? { ...runtime.input, text: command.text } : undefined,
+-			);
+-		},
+-	},
+-	{
+-		name: "model",
+-		inline: true,
+-		aliases: ["models"],
+-		icon: "model",
+-		description: "为当前会话切换模型",
+-		acpDescription: "Show current model selection",
+-		inlineHint: "[model]",
+-		allowArgs: true,
+-		modelArgument: true,
+-		getTuiAutocompleteDescription: modelAutocompleteDescription,
+-		handle: async (command, runtime) => {
+-			if (!command.args) {
+-				await outputCurrentModel(runtime);
+-				return;
+-			}
+-			const selector = command.args.trim();
+-			const { model: match, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
+-			if (!match) {
+-				return usage(
+-					`Unknown model: ${selector}. Use ACP \`session/setModel\` for picker-driven selection or list available models with /model.`,
+-					runtime,
+-				);
+-			}
+-			const speedError = speed && modelSpeedError(match, speed);
+-			if (speedError) return usage(speedError, runtime);
+-			return changeModel(runtime, "Failed to set model", async () => {
+-				await runtime.session.setModel(match);
+-				if (thinkingLevel !== undefined) runtime.session.setThinkingLevel(thinkingLevel);
+-				if (speed) runtime.session.setModelSpeed(speed);
+-				return `Model set to ${match.provider}/${match.id}.`;
+-			});
+-		},
+-		handleTui: async (command, runtime) => {
+-			clearSubmittedText(runtime);
+-			const selector = command.args.trim();
+-			if (selector) await switchModelTui(selector, runtime.ctx);
+-			else runtime.ctx.showModelSelector();
+-		},
+-	},
+-	{
+-		name: "switch",
+-		inline: true,
+-		icon: "swap",
+-		get description() {
+-			return `Switch model for this session (same as ${formatKeyHint("alt+p")}); accepts fuzzy ids, provider/id, @role, :level, :speed`;
+-		},
+-		acpDescription: "Switch model for this session only",
+-		acpInputHint: "[model]",
+-		inlineHint: "[model]",
+-		allowArgs: true,
+-		modelArgument: true,
+-		getTuiAutocompleteDescription: modelAutocompleteDescription,
+-		handle: async (command, runtime) => {
+-			const selector = command.args.trim();
+-			if (!selector) {
+-				await outputCurrentModel(runtime);
+-				return;
+-			}
+-			const { model, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
+-			if (!model) return usage(`Unknown model: ${selector}`, runtime);
+-			const speedError = speed && modelSpeedError(model, speed);
+-			if (speedError) return usage(speedError, runtime);
+-			return changeModel(runtime, "Failed to switch model", async () => {
+-				await runtime.session.setModelTemporary(model, thinkingLevel);
+-				if (speed) runtime.session.setModelSpeed(speed);
+-				return `Session-only model: ${formatModelString(model)}.`;
+-			});
+-		},
+-		handleTui: async (command, runtime) => {
+-			clearSubmittedText(runtime);
+-			const selector = command.args.trim();
+-			if (selector) await switchModelTui(selector, runtime.ctx);
+-			else runtime.ctx.showModelSelector({ temporaryOnly: true });
+-		},
+-	},
+-	speedToggle("fast", "Toggle fast service (priority tier)"),
+-	speedToggle("ultrafast", "Toggle Ultrafast service on supported OpenAI-family models"),
+-	{
+-		name: "slow",
+-		inline: true,
+-		inlineArgumentCompleter: () => completeToggle,
+-		icon: "fast",
+-		description:
+-			"切换慢速模式：OpenAI 和 Google 使用 flex 层级；Claude 会话达到上限后，Anthropic 以低优先级继续",
+-		allowArgs: true,
+-		...replyHandlers("Usage: /slow [on|off]\nCheck status with /session info.", runSlowCommand),
+-	},
+-	{
+-		name: "skillful",
+-		inline: true,
+-		icon: "compass",
+-		description: "切换是否在系统提示词中列出可用技能（仅本次会话）",
+-		acpDescription: "Toggle skill listing",
+-		acpInputHint: "[on|off|status]",
+-		subcommands: subcommands({
+-			on: inlineChoice("List skills in the prompt for this session"),
+-			off: inlineChoice("Omit the skills listing for this session"),
+-			status: inlineChoice("Show skill listing status"),
+-		}),
+-		allowArgs: true,
+-		getTuiAutocompleteDescription: runtime =>
+-			`Skill listing: ${cfgSkillful.get(runtime.ctx.viewSession.settings) ? "on" : "off"}`,
+-		...replyHandlers("Usage: /skillful [on|off|status]", async (args, session, _settings, tui) => {
+-			const arg = args.trim().toLowerCase();
+-			if (arg === "status") {
+-				const state = cfgSkillful.get(session.settings) ? "on" : "off";
+-				return `Skill listing: ${state}${tui ? "." : " (session override; default from the skillful setting)."}`;
+-			}
+-			let enabled: boolean;
+-			if (arg === "on" || arg === "off") enabled = await session.setSkillful(arg === "on");
+-			else if (!arg || arg === "toggle") enabled = await session.toggleSkillful();
+-			else return undefined;
+-			return `Skill listing ${enabled ? "enabled" : "disabled"} for this session.`;
+-		}),
+-	},
+-	{
+-		name: "text-tools",
+-		inline: true,
+-		icon: "compass",
+-		description: "允许当前模型通过文本调用工具（危险，按模型保存）",
+-		acpDescription: "Allow tool calls written as text (dangerous)",
+-		acpInputHint: "[on|off|reset|status]",
+-		subcommands: subcommands({
+-			on: inlineChoice("Dangerous: run calls this model writes as text, injected ones included"),
+-			off: inlineChoice("Refuse them without notices"),
+-			reset: inlineChoice("Forget what is saved for this model"),
+-			status: inlineChoice("Show whether they run"),
+-		}),
+-		allowArgs: true,
+-		...replyHandlers("Usage: /text-tools [on|off|reset|status]", async (args, session) => {
+-			const arg = args.trim().toLowerCase();
+-			const model = session.model;
+-			if (!model) return { error: "No model selected." };
+-			const consent = session.textToolCallConsent;
+-			if (arg === "on" && hasKnownNativeToolCalls(model)) return { error: consent.status(model) };
+-			if (arg === "on" || arg === "off" || arg === "reset") {
+-				consent.set(model, arg === "reset" ? undefined : arg === "on");
+-				// An in-band dialect carries the tools in the prompt.
+-				if (session.agent.configuredDialect(model) !== undefined) await session.forceHeadFold();
+-			} else if (arg && arg !== "status") return undefined;
+-			return { result: consent.status(model) };
+-		}),
+-	},
+-	{
+-		name: "extended-context",
+-		inline: true,
+-		icon: "expand",
+-		description: "切换本次会话的扩展上下文窗口",
+-		acpDescription: "Toggle extended context",
+-		acpInputHint: "[on|off|status]",
+-		subcommands: subcommands({
+-			on: inlineChoice("Enable larger context windows"),
+-			off: inlineChoice("Use default or standard-pricing context windows"),
+-			status: inlineChoice("Show extended context status"),
+-		}),
+-		allowArgs: true,
+-		getTuiAutocompleteDescription: runtime =>
+-			`Extended context: ${cfgExtendedContext.get(runtime.ctx.viewSession.settings) ? "on" : "off"}`,
+-		...replyHandlers("Usage: /extended-context [on|off|status]", (args, _session, settings) => {
+-			const arg = args.trim().toLowerCase();
+-			const current = cfgExtendedContext.get(settings);
+-			if (arg === "status") return `Extended context is ${current ? "on" : "off"}.`;
+-			const enabled = toggleTarget(arg === "toggle" ? "" : arg, current);
+-			if (enabled === undefined) return undefined;
+-			// Session-scoped override: a persisted write would resize every running instance's window.
+-			cfgExtendedContext.override(settings, enabled);
+-			return `Extended context ${enabled ? "enabled" : "disabled"} for this session.`;
+-		}),
+-	},
+-	{
+-		name: "computer",
+-		inline: true,
+-		inlineArgumentCompleter: () => completeToggle,
+-		icon: "computer",
+-		description: "切换本次会话的电脑操作功能",
+-		allowArgs: true,
+-		// Session-scoped override, never persisted; the session's setting listener reconciles
+-		// the prompt without a mid-session cache-busting rebuild.
+-		handle: replyHandlers("Usage: /computer [on|off]\nCheck status with /session info.", (args, session) => {
+-			const enable = toggleTarget(args.toLowerCase(), cfgComputerEnabled.get(session.settings));
+-			if (enable === undefined) return undefined;
+-			if (!switchPrelude(session, COMPUTER_PRELUDE, enable)) return "Computer use is unavailable in this session.";
+-			return `Computer use ${enable ? "enabled" : "disabled"} for this session.`;
+-		}).handle,
+-	},
+-	{
+-		name: "ratchet",
+-		icon: "loop",
+-		description: "为大模型流程创建或复用评测，并在无人值守时迭代优化",
+-		inlineHint: "[flow and goal]",
+-		allowArgs: true,
+-		handle: (command, runtime) => {
+-			const armed = prepareRatchet(runtime.session, command.args);
+-			if ("error" in armed) return usage(armed.error, runtime);
+-			return { prompt: armed.kickoff };
+-		},
+-		handleTui: async (command, runtime) => {
+-			const { session } = runtime.ctx;
+-			const armed = prepareRatchet(session, command.args);
+-			clearSubmittedText(runtime);
+-			if ("error" in armed) {
+-				runtime.ctx.showWarning(armed.error);
+-				return;
+-			}
+-			// Same delivery as /guided-goal: the kickoff is a hidden developer message queued behind
+-			// any in-flight run; the agent's batched `ask` is the first thing the user sees.
+-			const images = runtime.input?.images?.length ? runtime.input.images : undefined;
+-			if (session.isStreaming) {
+-				await session.followUp(armed.kickoff, images, { synthetic: true });
+-				return;
+-			}
+-			try {
+-				await session.prompt(armed.kickoff, images ? { synthetic: true, images } : { synthetic: true });
+-			} catch (error) {
+-				if (!(error instanceof AgentBusyError)) throw error;
+-				await session.followUp(armed.kickoff, images, { synthetic: true });
+-			}
+-		},
+-	},
+-	{
+-		name: "prewalk",
+-		icon: "prewalk",
+-		description: "启用、重新开始或取消一次性模型交接",
+-		allowArgs: true,
+-		allowFileArgs: false,
+-		acpDescription: "Arm, restart, or cancel prewalk",
+-		acpInputHint: "[into] | restart [from] [into] | off",
+-		subcommands: subcommands({
+-			restart: [
+-				"Return to the planning model and re-arm the handoff (default prewalk.from → prewalk.into)",
+-				"[from] [into]",
+-			],
+-			off: "Cancel this session's handoff without changing the active model",
+-		}),
+-		handle: async (command, runtime) => {
+-			const [verb, ...rest] = command.args.trim().split(/\s+/).filter(Boolean);
+-			const keyword = verb?.toLowerCase();
+-			const restart = keyword === "restart";
+-			const off = keyword === "off";
+-			const args = restart || off ? rest : verb ? [verb, ...rest] : [];
+-			if (args.length > (restart ? 2 : off ? 0 : 1)) {
+-				return usage("Usage: /prewalk [into] | restart [from] [into] | off", runtime);
+-			}
+-			const { session } = runtime;
+-			if (off) {
+-				const armed = session.getPrewalkState() !== undefined;
+-				session.disarmPrewalk();
+-				await runtime.output(
+-					armed
+-						? "Prewalk off: canceled this session's pending handoff; keeping the active model."
+-						: "Prewalk already off for this session; keeping the active model.",
+-				);
+-				return;
+-			}
+-			const into = (restart ? args[1] : args[0]) ?? cfgPrewalkInto.get(runtime.settings);
+-			const target = resolveAuthedModel(into, runtime);
+-			if (typeof target === "string") return usage(target, runtime);
+-			if (!restart) {
+-				if (session.armPrewalk(target.model, target.thinkingLevel)) {
+-					await runtime.output(
+-						`Prewalk on: switching to ${target.model.provider}/${target.model.id} at the next edit/write (todo-gated).`,
+-					);
+-				}
+-				return;
+-			}
+-			const from = args[0] ?? cfgPrewalkFrom.get(runtime.settings);
+-			const source = resolveAuthedModel(from, runtime);
+-			if (typeof source === "string") return usage(source, runtime);
+-			const result = await session.restartPrewalk(
+-				source.model,
+-				source.thinkingLevel,
+-				target.model,
+-				target.thinkingLevel,
+-			);
+-			if (result === "rejected") return;
+-			const sourceLabel = `${from} (${source.model.provider}/${source.model.id})`;
+-			const targetLabel = `${into} (${target.model.provider}/${target.model.id})`;
+-			await runtime.output(
+-				result === "armed"
+-					? `Prewalk restarted: using ${sourceLabel} for planning, then switching to ${targetLabel} at the next edit/write (todo-gated).`
+-					: `Prewalk reset: using ${sourceLabel}; ${into} resolves to the same model and thinking level, so no handoff was armed.`,
+-			);
+-		},
+-	},
+-	{
+-		name: "modelpreset",
+-		icon: "model",
+-		description: "保存和切换模型预设（角色模型及思考强度）",
+-		acpDescription: "Manage model presets",
+-		acpInputHint: "[list|save|switch|clear|delete] [name]",
+-		inlineHint: "[save|switch|clear|delete|list] [name]",
+-		subcommands: subcommands({
+-			list: "List saved presets",
+-			save: ["Save the current role models and thinking level", "<name>"],
+-			switch: ["Apply a saved preset", "<name>"],
+-			clear: "Leave the current preset for the configured role models",
+-			delete: ["Delete a saved preset", "<name>"],
+-		}),
+-		allowArgs: true,
+-		getTuiAutocompleteDescription: runtime => {
+-			const count = getModelPresetNames(runtime.ctx.settings).length;
+-			return count > 0 ? `Presets: ${count} saved` : "Presets: none saved";
+-		},
+-		handle: async (command, runtime) => {
+-			const outcome = await runPresetsCommand(command.args, runtime.settings, runtime.session);
+-			if (outcome.usage) return usage(outcome.message, runtime);
+-			await runtime.output(outcome.message);
+-			if (outcome.switched) await runtime.notifyTitleChanged?.();
+-			if (outcome.changedConfig) await runtime.notifyConfigChanged?.();
+-		},
+-		handleTui: async (command, runtime) => {
+-			clearSubmittedText(runtime);
+-			const { ctx } = runtime;
+-			let args = command.args;
+-			if (!args.trim()) {
+-				const names = getModelPresetNames(ctx.settings);
+-				if (names.length === 0) {
+-					ctx.showStatus(NO_PRESETS_MESSAGE);
+-					return;
+-				}
+-				const active = findActiveModelPreset(ctx.settings);
+-				// Preset names never hold spaces or parentheses, so this entry cannot collide with one.
+-				const options = ctx.settings.sessionModelPreset ? [...names, NO_PRESET_OPTION] : names;
+-				// Opens on the preset in use; typing filters, as in the other pickers.
+-				const picked = await ctx.showHookSelector(
+-					"Switch to model preset",
+-					options,
+-					{
+-						initialIndex: active === undefined ? undefined : Math.max(0, names.indexOf(active)),
+-						searchable: true,
+-					},
+-					{ kind: "user" },
+-				);
+-				if (picked === undefined) return;
+-				args = picked === NO_PRESET_OPTION ? "clear" : `switch ${picked}`;
+-			}
+-			const outcome = await runPresetsCommand(args, ctx.settings, ctx.session);
+-			if (outcome.switched) {
+-				ctx.statusLine.refresh();
+-				ctx.updateEditorBorderColor();
+-			}
+-			if (outcome.failed || outcome.usage || outcome.shadowed) ctx.showWarning(outcome.message);
+-			else ctx.showStatus(outcome.message, outcome.changedConfig ? feedback.state : undefined);
+-		},
+-	},
+-	{
+-		name: "sampling",
+-		inline: true,
+-		icon: "gauge",
+-		description: "查看或覆盖本次会话的采样参数（支持程度因服务商而异）",
+-		inlineHint: "[parameter] [value|default]",
+-		allowArgs: true,
+-		subcommandOptional: true,
+-		subcommands: SAMPLING_PARAMETERS.map(({ name, description }) => ({
+-			name,
+-			description,
+-			usage: "[value|default]",
+-			inline: true,
+-		})),
+-		handle: async (command, runtime) => {
+-			const { verb, rest } = parseSubcommand(command.args);
+-			const { session } = runtime;
+-			if (!verb) {
+-				await runtime.output(
+-					SAMPLING_PARAMETERS.map(({ name, key }) => formatSamplingParameter(name, session.agent[key])).join(", "),
+-				);
+-				return;
+-			}
+-			const parameter = SAMPLING_PARAMETERS.find(({ name }) => name === verb);
+-			if (!parameter) return usage("Usage: /sampling [temperature|top_p|top_k] [value|default]", runtime);
+-
+-			if (rest) {
+-				if (rest.toLowerCase() === "default") {
+-					await session.setSamplingOverride(parameter.key, undefined);
+-				} else {
+-					const value = Number(rest);
+-					if (!DECIMAL.test(rest) || !parameter.accepts(value)) {
+-						return usage(`${parameter.name} expects ${parameter.description}, or default.`, runtime);
+-					}
+-					await session.setSamplingOverride(parameter.key, value);
+-				}
+-			}
+-			await runtime.output(formatSamplingParameter(parameter.name, session.agent[parameter.key]));
+-		},
+-	},
+-	{
+-		name: "dose",
+-		icon: "gauge",
+-		description: "按预设或 L43N1087+0.2 这样的格式调整本次会话的模型神经元",
+-		inlineHint: "[preset[*scale] | L<layer>N<neuron>±<dose> ... | off]",
+-		allowArgs: true,
+-		handle: async (command, runtime) => {
+-			const { session } = runtime;
+-			const { model } = session;
+-			const args = command.args.trim();
+-			if (args.toLowerCase() === "off") {
+-				await session.setDoses(undefined);
+-				await runtime.output("Neuron doses off.");
+-				return;
+-			}
+-			if (!model?.supportsDoses) {
+-				return usage(`${model?.name ?? "The current model"} does not take neuron doses.`, runtime);
+-			}
+-			const presets = dosePresets(model);
+-			if (args) {
+-				const parsed = parseDoses(args, presets);
+-				if ("error" in parsed) return usage(parsed.error, runtime);
+-				await session.setDoses({ modelId: model.id, neurons: parsed.neurons });
+-			}
+-			const { doses } = session;
+-			await runtime.output(
+-				doses?.modelId === model.id
+-					? `Dosing ${formatDoses(doses.neurons)}. /dose off stops.`
+-					: `No neurons dosed. Presets: ${Object.keys(presets).join(", ")}.`,
+-			);
+-		},
+-	},
+-	{
+-		name: "effort",
+-		inline: true,
+-		inlineArgumentCompleter: buildEffortArgumentCompletions,
+-		icon: "gauge",
+-		get description() {
+-			return `Set reasoning effort (thinking level, intelligence) for this session; ${formatKeyHint("shift+tab")} cycles levels`;
+-		},
+-		acpDescription: "Set or show reasoning effort (thinking level, intelligence)",
+-		acpInputHint: "[level]",
+-		inlineHint: "[level]",
+-		allowArgs: true,
+-		subcommands: CLI_THINKING_LEVELS.map(level => ({
+-			name: level,
+-			description: getConfiguredThinkingLevelMetadata(level).description,
+-		})),
+-		getTuiAutocompleteDescription: runtime =>
+-			`Thinking: ${runtime.ctx.viewSession.configuredThinkingLevel() ?? "model default"}`,
+-		handle: async (command, runtime) => {
+-			const session = runtime.session;
+-			if (!command.args.trim()) {
+-				await runtime.output(
+-					session.model?.reasoning
+-						? `Thinking: ${session.configuredThinkingLevel() ?? "model default"}\nAvailable: ${session.getAvailableEffortSelectors().join(", ")}`
+-						: noThinkingMessage(session),
+-				);
+-				return;
+-			}
+-			const resolved = resolveThinkingArgument(session, command.args);
+-			if ("error" in resolved) return usage(resolved.error, runtime);
+-			session.setThinkingLevel(resolved.level);
+-			await runtime.output(`Thinking set to ${resolved.level}.`);
+-			// `setThinkingLevel` emits `thinking_level_changed`, which hosts with a
+-			// session-lifetime subscription (ACP) already turn into a config push.
+-			await runtime.notifyConfigChanged?.({ handledBySessionEvent: true });
+-		},
+-		handleTui: (command, runtime) => {
+-			clearSubmittedText(runtime);
+-			const { ctx } = runtime;
+-			const session = ctx.viewSession;
+-			if (!command.args.trim()) {
+-				if (session.model?.reasoning) ctx.showThinkingSelector();
+-				else ctx.showStatus(noThinkingMessage(session));
+-				return;
+-			}
+-			const resolved = resolveThinkingArgument(session, command.args);
+-			if ("error" in resolved) {
+-				ctx.showError(resolved.error);
+-				return;
+-			}
+-			// thinking_level_changed refreshes the status line and editor border.
+-			session.setThinkingLevel(resolved.level);
+-			ctx.showStatus(`Thinking set to ${resolved.level}.`, feedback.state);
+-		},
+-	},
+-];
+-
+-function formatSamplingParameter(name: string, value: number | undefined): string {
+-	return `${name}: ${value ?? "provider default"}`;
+-}
+-
+-const NO_PRESETS_MESSAGE = "No model presets saved. Use /modelpreset save <name> to create one.";
+-const NO_PRESET_OPTION = "(no preset: configured role models)";
+-
+-interface PresetsCommandOutcome {
+-	message: string;
+-	shadowed?: boolean;
+-	usage?: boolean;
+-	failed?: boolean;
+-	switched?: boolean;
+-	changedConfig?: boolean;
+-}
+-
+-/** Shared by the ACP and TUI handlers of `/modelpreset`; `args` is everything after the command name. */
+-async function runPresetsCommand(
+-	args: string,
+-	settings: Settings,
+-	session: ModelPresetSession,
+-): Promise<PresetsCommandOutcome> {
+-	const [sub = "list", ...rest] = args.trim().split(/\s+/).filter(Boolean);
+-	const name = rest.join(" ");
+-	if (sub === "list") {
+-		const names = getModelPresetNames(settings);
+-		return { message: names.length > 0 ? `Model presets: ${names.join(", ")}` : NO_PRESETS_MESSAGE };
+-	}
+-	if (sub === "clear") {
+-		if (name) return { message: "Usage: /modelpreset clear", usage: true };
+-		const result = await applyModelPreset(settings, session, undefined);
+-		return {
+-			message: formatModelPresetSwitch(undefined, result),
+-			failed: result.kind !== "switched",
+-			switched: result.kind === "switched",
+-			changedConfig: result.kind === "switched" || result.kind === "failed",
+-		};
+-	}
+-	if (sub !== "save" && sub !== "switch" && sub !== "delete") {
+-		return {
+-			message: "Usage: /modelpreset [list | save <name> | switch <name> | clear | delete <name>]",
+-			usage: true,
+-		};
+-	}
+-	if (!name) return { message: `Usage: /modelpreset ${sub} <name>`, usage: true };
+-	if (sub === "save") {
+-		if (!isValidModelPresetName(name)) {
+-			return { message: `Invalid preset name "${name}": use a letter, then letters, digits, - or _`, usage: true };
+-		}
+-		return { ...saveSessionModelPreset(settings, session, name), changedConfig: true };
+-	}
+-	if (sub === "switch") {
+-		const result = await applyModelPreset(settings, session, name);
+-		return {
+-			message: formatModelPresetSwitch(name, result),
+-			failed: result.kind !== "switched",
+-			switched: result.kind === "switched",
+-			changedConfig: result.kind === "switched" || result.kind === "failed",
+-		};
+-	}
+-	const result = deleteModelPreset(settings, name);
+-	if (result === "deleted") return { message: `Deleted model preset "${name}"`, changedConfig: true };
+-	if (result === "project") {
+-		return { message: `Preset "${name}" is defined by a project or --config file; remove it there`, failed: true };
+-	}
+-	return { message: `Preset not found: ${name}`, failed: true };
+-}
++import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
++import { feedback } from "../modes/view-model/chrome/status-notice";
++import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
++import * as path from "node:path";
++import type { Api, Model } from "@oh-my-pi/pi-ai";
++import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
++import { hasKnownNativeToolCalls } from "@oh-my-pi/pi-catalog/compat/native-tool-calls";
++import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
++import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
++import {
++	formatModelString,
++	getModelMatchPreferences,
++	type ResolveCliModelResult,
++	resolveCliModel,
++	splitCliModelSpeed,
++} from "../config/model-resolver";
++import {
++	MODEL_SPEED_TIERS,
++	type ModelSpeed,
++	modelSpeedError,
++	realizesServiceTierSetting,
++} from "../config/service-tier";
++import type { Settings } from "../config/settings";
++import {
++	applyModelPreset,
++	deleteModelPreset,
++	findActiveModelPreset,
++	formatModelPresetSwitch,
++	getModelPresetNames,
++	isValidModelPresetName,
++	type ModelPresetSession,
++	saveSessionModelPreset,
++} from "../config/model-presets";
++import { describeLoopCondition } from "../modes/loop-condition";
++import { describeLoopLimitRuntime } from "../modes/loop-limit";
++import type { InteractiveModeContext } from "../modes/types";
++import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
++import type { AgentSession } from "../session/agent-session";
++import { isLocalAgentSession } from "../session/agent-session-handle";
++import { modelMentionSelector } from "../session/model-mention-syntax";
++import { describePreferredModel } from "../session/retry-fallback-reason";
++import type { SamplingParameter } from "../session/session-entries";
++import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
++import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
++import { dosePresets, formatDoses, parseDoses } from "./helpers/dose";
++import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
++import { parseSubcommand, usage } from "./helpers/parse";
++import { handleSecurityCommand } from "./helpers/security";
++import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
++import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
++import type {
++	GoalCommandResult,
++	SlashCommandResult,
++	SlashCommandRuntime,
++	SlashCommandSpec,
++	TuiSlashCommandRuntime,
++} from "./types";
++import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
++import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
++import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
++import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
++import { cfgExtendedContext } from "../session/context-settings";
++import { cfgGoalEnabled } from "../goals/settings";
++import { cfgPlanEnabled } from "../plan-mode/settings";
++import { formatKeyHint } from "../ui/keys/hints";
++
++/**
++ * Resolve a `/model` / `/switch` / `/prewalk` selector the way `omp bench` and
++ * `--model` do: exact `provider/id`, fuzzy ids (`opus`), role aliases (`@smol`,
++ * `smol`), and `:level` thinking suffixes. A leading `^` (the composer's model
++ * mention completion) is accepted. Unqualified selectors prefer the session's
++ * `--models` scope, else the authenticated set, before the full catalog.
++ */
++function resolveSessionModelSelector(
++	selector: string,
++	session: AgentSession,
++	settings: Settings,
++): ResolveCliModelResult {
++	const scoped = session.scopedModels.map(entry => entry.model);
++	return resolveCliModel({
++		cliModel: modelMentionSelector(selector),
++		modelRegistry: session.modelRegistry,
++		availableModels: scoped.length > 0 ? scoped : undefined,
++		settings,
++		preferences: getModelMatchPreferences(settings),
++	});
++}
++
++/** A `/model` or `/switch` selection: the resolved model plus its `:<speed>` suffix, if any. */
++type ModelSwitch = ResolveCliModelResult & { speed?: ModelSpeed };
++
++/** Resolve a `/model` / `/switch` selector, splitting a `:<speed>` suffix off it as `--model` does (`opus:high:fast`). */
++function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): ModelSwitch {
++	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), () => session.modelRegistry.getAll());
++	return { ...resolveSessionModelSelector(base, session, settings), speed };
++}
++
++/** TUI `/model <selector>` and `/switch <selector>`: a session-only switch, like a pick in either picker. */
++async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
++	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.session, ctx.settings);
++	if (!model) {
++		ctx.showError(`Unknown model: ${selector}`);
++		return;
++	}
++	const speedError = speed && modelSpeedError(model, speed);
++	if (speedError) {
++		ctx.showError(speedError);
++		return;
++	}
++	if (warning) ctx.showStatus(warning);
++	await ctx.switchSessionModel(model, thinkingLevel, speed);
++}
++
++type ResolvedModel = { model: Model<Api>; thinkingLevel: ResolveCliModelResult["thinkingLevel"] };
++
++/** Resolve a `/prewalk` selector to a model with configured auth, or the reason it cannot be used. */
++function resolveAuthedModel(selector: string, runtime: SlashCommandRuntime): ResolvedModel | string {
++	const { model, thinkingLevel, error } = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
++	if (error || !model) return error ?? `Model "${selector}" not found`;
++	if (!runtime.session.modelRegistry.hasConfiguredAuth(model)) return `No API key for ${model.provider}/${model.id}`;
++	return { model, thinkingLevel };
++}
++
++async function outputCurrentModel(runtime: SlashCommandRuntime): Promise<void> {
++	const model = runtime.session.model;
++	if (!model) return runtime.output("No model is currently selected.");
++	const preferred = runtime.session.preferredModel;
++	const standIn = preferred ? `\n${describePreferredModel(preferred, Date.now())}.` : "";
++	await runtime.output(`Current model: ${model.provider}/${model.id}${standIn}`);
++}
++
++/** Apply a model change, report it, and notify the host; failures are reported as `<failure>: <error>`. */
++async function changeModel(
++	runtime: SlashCommandRuntime,
++	failure: string,
++	apply: () => Promise<string>,
++): Promise<SlashCommandResult> {
++	try {
++		await runtime.output(await apply());
++		await runtime.notifyTitleChanged?.();
++		await runtime.notifyConfigChanged?.();
++	} catch (err) {
++		return usage(`${failure}: ${errorMessage(err)}`, runtime);
++	}
++}
++
++function modelAutocompleteDescription(runtime: TuiSlashCommandRuntime): string {
++	const model = runtime.ctx.viewSession.model;
++	return model ? `Model: ${model.provider}/${model.id}` : "Model: none selected";
++}
++
++const PLAN_YOLO_REFUSAL = "Plan mode is unavailable in a --plan-yolo session.";
++
++/**
++ * Why a text-mode host cannot enter plan mode now, or `undefined` when it can.
++ *
++ * @param session the session that would enter plan mode
++ * @returns the refusal shown to the user, if any
++ */
++function planModeRefusal(
++	session: Pick<AgentSession, "settings" | "restrictToolNames" | "getGoalModeState" | "planYoloConfigured">,
++): string | undefined {
++	if (!cfgPlanEnabled.get(session.settings)) return "Plan mode is disabled. Enable it in settings (plan.enabled).";
++	// `--plan-yolo` approves its own plan; explicit plan mode would lose its approval to it.
++	if (session.planYoloConfigured) return PLAN_YOLO_REFUSAL;
++	// Plan mode ends with `propose`, which a --no-tools session does not register.
++	if (session.restrictToolNames) return "Plan mode is unavailable in a --no-tools session.";
++	if (session.getGoalModeState()) return "Exit goal mode first.";
++	return undefined;
++}
++
++/** TUI handler for a mode command that takes its whole draft as the mode's prompt. */
++function draftModeHandler(
++	run: (
++		ctx: InteractiveModeContext,
++		prompt: string | undefined,
++		input: TuiSlashCommandRuntime["input"],
++	) => Promise<boolean>,
++): SlashCommandSpec["handleTui"] {
++	return (command, runtime) =>
++		runWithDetachedDraft(command, runtime, () => {
++			const input = runtime.input;
++			const richText = stripDraftPrefix(input?.richText, command.text.length - command.args.length);
++			return run(runtime.ctx, command.args || undefined, input && { ...input, richText });
++		});
++}
++
++/** Whether the session runs on the Ultrafast tier (`ultra`) or on Fast without Ultrafast, as `/fast` and `/ultrafast` report it. */
++function speedTierEnabled(
++	session: { isUltrafastModeEnabled(): boolean; isFastModeEnabled(): boolean },
++	ultra: boolean,
++): boolean {
++	return ultra ? session.isUltrafastModeEnabled() : !session.isUltrafastModeEnabled() && session.isFastModeEnabled();
++}
++
++const completeToggle = buildArgumentCompletions(subcommands({ on: "Enable this mode", off: "Disable this mode" }));
++
++/** Fast and Ultrafast toggle their own tier; the legacy `/fast ultra` always enables Ultrafast. */
++function speedToggle(name: "fast" | "ultrafast", description: string): SlashCommandSpec {
++	const label = name === "ultrafast" ? "Ultrafast" : "Fast";
++	return {
++		name,
++		inline: true,
++		inlineArgumentCompleter: () => completeToggle,
++		icon: name === "ultrafast" ? "rocket" : "fast",
++		description,
++		allowArgs: true,
++		getTuiAutocompleteDescription: runtime => {
++			const session = runtime.ctx.viewSession;
++			if (session.model && !realizesServiceTierSetting(MODEL_SPEED_TIERS[name], session.model)) {
++				return `${label}: unavailable for ${session.model.id}`;
++			}
++			if (!isLocalAgentSession(session)) return description;
++			return `${label}: ${speedTierEnabled(session, name === "ultrafast") ? "on" : "off"}`;
++		},
++		...replyHandlers(
++			`Usage: /${name} [on|off]\nCheck status with /session info.`,
++			(args, session) => {
++				const arg = args.toLowerCase();
++				const legacyUltra = name === "fast" && arg === "ultra";
++				const ultra = name === "ultrafast" || legacyUltra;
++				const tier = legacyUltra ? "Ultrafast" : label;
++				const model = session.model;
++				const enabled = speedTierEnabled(session, ultra);
++				const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
++				if (enable === undefined) return undefined;
++				const applied = ultra
++					? (!enable && (!model || serviceTierFamily(model) !== "openai")) || session.setUltrafastMode(enable)
++					: session.setFastMode(enable);
++				if (!applied) {
++					let error = `${tier} is unavailable for ${model?.id ?? "the current model"}.`;
++					if (ultra && model && realizesServiceTierSetting("priority", model)) {
++						error += session.isFastModeActive() ? " Fast is already on." : " Use /fast on.";
++					}
++					return { error };
++				}
++				if (ultra && enable && model && session.effectiveServiceTier(model) === "priority") {
++					return { result: `Ultrafast is unavailable on ${model.id}; fell back to Fast.` };
++				}
++				return `${tier} mode ${enable ? "enabled" : "disabled"}.`;
++			},
++			feedback.state,
++		),
++	};
++}
++
++/**
++ * `/slow [on|off]` for the active model: the `flex` service tier on
++ * OpenAI/Google, subscription low priority (`providers.anthropic.slowMode`
++ * `auto`/`off`) on Anthropic. Bare invocation toggles.
++ */
++function runSlowCommand(args: string, session: AgentSession): string | undefined {
++	const enable = toggleTarget(args.toLowerCase(), session.isSlowModeEnabled());
++	if (enable === undefined) return undefined;
++	const anthropic = session.model?.provider === "anthropic";
++	if (!session.setSlowMode(enable)) {
++		return "The current model has no slow mode: /slow uses the flex tier on OpenAI/Google models and low priority on Anthropic subscriptions.";
++	}
++	if (!session.isSlowModeEnabled()) {
++		return anthropic
++			? "Slow mode off: at your Claude usage limit, requests may get a short wrap-up allowance, then wait for the limit to reset."
++			: "Slow mode off.";
++	}
++	if (!anthropic) return "Slow mode on: requests use the flex tier (lower cost, higher latency).";
++	const resetsAtSec = session.getAnthropicSlowModeLane()?.activeResetsAtSec();
++	return resetsAtSec !== undefined
++		? `Slow mode on: continuing at low priority until your limit resets at ${formatSlowModeResetClock(resetsAtSec)}. Your weekly limit still applies, and responses may pause while waiting for spare capacity.`
++		: "Slow mode on: when your Claude subscription hits its session limit and Anthropic offers low priority, requests switch to it after any wrap-up allowance.";
++}
++
++/** Tools the ratchet loop needs: the eval kernel hosts `ratchet()`, `task` runs its analyzer. */
++const RATCHET_REQUIRED_TOOLS = ["eval", "task"] as const;
++
++/**
++ * Arm `/ratchet`: enable the ratchet prelude for this session (override, never persisted) and
++ * render the kickoff prompt carrying the user's request as data.
++ */
++function prepareRatchet(session: AgentSession, request: string): { kickoff: string } | { error: string } {
++	const tools = session.getEnabledToolNames();
++	const missing = RATCHET_REQUIRED_TOOLS.filter(tool => !tools.includes(tool));
++	if (missing.length > 0) return { error: `/ratchet needs the ${missing.join(" and ")} tool active.` };
++	const previous = cfgRatchetEnabled.get(session.settings);
++	if (!previous) cfgRatchetEnabled.override(session.settings, true);
++	if (!session.getEvalPreludes().some(definition => definition.name === "ratchet")) {
++		if (!previous) cfgRatchetEnabled.override(session.settings, previous);
++		return { error: "The ratchet eval prelude is unavailable in this session." };
++	}
++	return { kickoff: prompt.render(ratchetKickoffPrompt, { request: request.trim() || undefined, tools }).trim() };
++}
++
++function shortDetail(value: string, limit = 48): string {
++	const singleLine = value.replace(/\s+/g, " ").trim();
++	return singleLine.length <= limit ? singleLine : `${singleLine.slice(0, limit - 1)}…`;
++}
++
++const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
++const SAMPLING_PARAMETERS = [
++	{
++		name: "temperature",
++		key: "temperature",
++		description: "有限的非负数",
++		accepts: value => Number.isFinite(value) && value >= 0,
++	},
++	{ name: "top_p", key: "topP", description: "0 到 1 之间的数", accepts: value => value >= 0 && value <= 1 },
++	{
++		name: "top_k",
++		key: "topK",
++		description: "非负整数",
++		accepts: value => Number.isSafeInteger(value) && value >= 0,
++	},
++] satisfies ReadonlyArray<{
++	name: string;
++	key: SamplingParameter;
++	description: string;
++	accepts: (value: number) => boolean;
++}>;
++
++export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
++	{
++		name: "security",
++		icon: "shield",
++		description: "规划、运行、检查、导入和对比 OMP 原生安全扫描",
++		allowArgs: true,
++		acpInputHint: "<plan|scan|status|cancel|scans|show|import|export|validate|compare|disposition>",
++		subcommands: subcommands({
++			plan: "Create an immutable security scan plan",
++			scan: "Start a planned or newly planned native scan",
++			status: "Show native scan operation status",
++			cancel: "Cancel a running native scan",
++			scans: "List stored project security scans",
++			show: "Render a scan or security:// resource",
++			import: "Import SARIF or a Codex Security bundle",
++			export: "Export a canonical bundle, SARIF, or report",
++			validate: "Validate one finding with OMP-native tools",
++			compare: "Compare finding lineage across two scans",
++			disposition: "Set a finding disposition with rationale",
++		}),
++		handle: handleSecurityCommand,
++	},
++	{
++		name: "settings",
++		inline: true,
++		icon: "settings",
++		description: "打开设置菜单",
++		handleTui: thenClear(ctx => ctx.showSettingsSelector()),
++	},
++	{
++		name: "setup",
++		aliases: ["providers"],
++		icon: "gear",
++		description: "打开提供商设置",
++		allowArgs: true,
++		subcommands: subcommands({
++			providers: "配置登录和网络搜索提供商",
++		}),
++		handleTui: thenClear(async (ctx, command) => {
++			const args = command.args.trim().toLowerCase();
++			if (args === "" || args === "providers") await ctx.showProviderSetup();
++			else ctx.showWarning(`Usage: /${command.name} [providers]`);
++		}),
++	},
++	{
++		name: "plan",
++		icon: "plan",
++		description: "切换计划模式（agent 先规划再执行）",
++		inlineHint: "[prompt]",
++		acpInputHint: "[on|off|prompt]",
++		hostFeature: "plan",
++		allowArgs: true,
++		getTuiAutocompleteDescription: runtime => {
++			if (!cfgPlanEnabled.get(runtime.ctx.settings)) return "Plan: disabled in settings";
++			if (runtime.ctx.planModeEnabled) {
++				const planFile = runtime.ctx.planModePlanFilePath;
++				return `Plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
++			}
++			if (runtime.ctx.vibeModeEnabled) return "Plan: blocked by vibe mode";
++			if (runtime.ctx.preciseModeEnabled) return "Plan: blocked by precise mode";
++			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Plan: blocked by goal mode";
++			return "Plan: off";
++		},
++		handle: async (command, runtime) => {
++			const { session, setPlanMode } = runtime;
++			if (!setPlanMode) return usage("Plan mode is not available in this mode.", runtime);
++
++			// `on` and `off` set the mode, so a repeated request never flips it back; a bare `/plan` toggles.
++			const args = command.args.trim();
++			const verb = args.toLowerCase();
++			const planning = session.getPlanModeState()?.enabled === true;
++			let enable = true;
++			if (verb === "off") enable = false;
++			else if (args === "") enable = !planning;
++
++			// Entering checks what the TUI checks; leaving works unless `--plan-yolo` owns the plan mode.
++			if (enable && !planning) {
++				const refusal = planModeRefusal(session);
++				if (refusal) return usage(refusal, runtime);
++				await setPlanMode(true);
++			} else if (!enable && planning) {
++				// `--plan-yolo` leaves plan mode on its own approval and restores the tools it saved.
++				if (session.planYoloConfigured) return usage(PLAN_YOLO_REFUSAL, runtime);
++				await setPlanMode(false);
++			}
++
++			// `/plan <task>` plans that task once plan mode is on.
++			if (args !== "" && verb !== "on" && verb !== "off") return { prompt: args };
++			await runtime.output(enable ? "Plan mode on." : "Plan mode off.");
++		},
++		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input)),
++	},
++	{
++		name: "plan-review",
++		icon: "plan",
++		description: "重新打开最近计划的审查（仅计划模式）",
++		getTuiAutocompleteDescription: runtime =>
++			runtime.ctx.planModeEnabled ? "Plan review: available" : "Plan review: plan mode inactive",
++		handleTui: thenClear(ctx => ctx.openPlanReview()),
++	},
++	{
++		name: "vibe",
++		icon: "wave",
++		description: "切换 Vibe 模式（持久快速工作会话；只读工具集）",
++		inlineHint: "[prompt]",
++		allowArgs: true,
++		getTuiAutocompleteDescription: runtime => {
++			if (runtime.ctx.vibeModeEnabled) return "Vibe: on";
++			if (runtime.ctx.planModeEnabled) return "Vibe: blocked by plan mode";
++			if (runtime.ctx.preciseModeEnabled) return "Vibe: blocked by precise mode";
++			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Vibe: blocked by goal mode";
++			return "Vibe: off";
++		},
++		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleVibeModeCommand(prompt, input)),
++	},
++	{
++		name: "precise",
++		icon: "precise",
++		description: "切换精确模式（Jev 检测到省略步骤时自动继续）",
++		inlineHint: "[prompt]",
++		allowArgs: true,
++		getTuiAutocompleteDescription: runtime => {
++			if (runtime.ctx.preciseModeEnabled) return "Precise: on";
++			if (runtime.ctx.planModeEnabled) return "Precise: blocked by plan mode";
++			if (runtime.ctx.vibeModeEnabled) return "Precise: blocked by vibe mode";
++			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Precise: blocked by goal mode";
++			return "Precise: off";
++		},
++		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePreciseModeCommand(prompt, input)),
++	},
++	{
++		name: "goal",
++		icon: "goal",
++		description: "切换目标模式（持久自主目标）",
++		subcommands: subcommands({
++			set: ["设置或替换目标", "<objective>"],
++			show: "显示当前目标详情",
++			pause: "暂停当前目标",
++			resume: "恢复已暂停的目标",
++			drop: "放弃当前目标",
++			budget: ["调整 Token 预算", "<N|off>"],
++		}),
++		inlineHint: "[objective]",
++		allowArgs: true,
++		hostFeature: "goal",
++		getTuiAutocompleteDescription: runtime => {
++			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
++			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
++			if (runtime.ctx.vibeModeEnabled) return "Goal: blocked by vibe mode";
++			if (runtime.ctx.preciseModeEnabled) return "Goal: blocked by precise mode";
++			const state = runtime.ctx.session.getGoalModeState();
++			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
++		},
++		// Hosts with a goal controller (RPC) own the goal; the handler reports and forwards the first turn's prompt.
++		handle: async (command, runtime) => {
++			if (!runtime.runGoalCommand) return usage("Goal mode is not available in this mode.", runtime);
++			let result: GoalCommandResult;
++			try {
++				result = await runtime.runGoalCommand(command.args);
++			} catch (error) {
++				return usage(errorMessage(error), runtime);
++			}
++			if (result.message) await runtime.output(result.message);
++			if (result.prompt) return { prompt: result.prompt };
++		},
++		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGoalModeCommand(prompt, input)),
++	},
++	{
++		name: "guided-goal",
++		icon: "compass",
++		description: "让代理在聊天中采访你，然后设置目标模式",
++		inlineHint: "[rough objective]",
++		allowArgs: true,
++		hostFeature: "goal",
++		// The host exposes the goal tool; the kickoff then runs as the prompt, as `/ratchet` does.
++		handle: async (command, runtime) => {
++			if (!runtime.startGuidedGoal) return usage("Goal mode is not available in this mode.", runtime);
++			try {
++				return { prompt: await runtime.startGuidedGoal(command.args) };
++			} catch (error) {
++				return usage(errorMessage(error), runtime);
++			}
++		},
++		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGuidedGoalCommand(prompt, input)),
++	},
++	{
++		name: "loop",
++		icon: "loop",
++		get description() {
++			return `Toggle loop mode. While enabled, the next prompt you send re-submits after every yield. Bound it with a count/duration, or gate it with \`--until '<cmd>'\` / \`--while '<cmd>'\` — the command's exit status decides whether the next iteration runs. ${formatKeyHint("escape")} suspends the ongoing loop. While a loop runs, typed messages steer it once; /loop <prompt> replaces its prompt and a bare /loop disables it.`;
++		},
++		acpDescription:
++			"Toggle loop mode: re-send the next prompt after every yield, bounded by a count or duration or gated by a --while/--until command. Abort pauses the loop; /loop off ends it.",
++		inlineHint: "[count|duration] [--while|--until '<cmd>'] [prompt]",
++		acpInputHint: "[off] [count|duration] [--while|--until '<cmd>'] [prompt]",
++		hostFeature: "loop",
++		allowArgs: true,
++		getTuiAutocompleteDescription: runtime => {
++			if (!runtime.ctx.loopModeEnabled) return "Loop: off";
++			if (runtime.ctx.loopModePaused) return "Loop: paused";
++			const bounds = [
++				runtime.ctx.loopLimit ? describeLoopLimitRuntime(runtime.ctx.loopLimit) : undefined,
++				runtime.ctx.loopCondition ? describeLoopCondition(runtime.ctx.loopCondition) : undefined,
++			].filter((part): part is string => part !== undefined);
++			if (bounds.length > 0) return `Loop: on (${bounds.join(", ")})`;
++			if (runtime.ctx.loopPrompt) return "Loop: on (repeating prompt)";
++			return "Loop: on (waiting for next prompt)";
++		},
++		// Hosts that run loops (RPC) own their state; the handler only reports and forwards the first prompt.
++		handle: async (command, runtime) => {
++			if (!runtime.runLoopCommand) return usage("Loop mode is not available in this mode.", runtime);
++			const result = runtime.runLoopCommand(command.args);
++			if ("error" in result) return usage(result.error, runtime);
++			if (result.message) await runtime.output(result.message);
++			if (result.prompt) return { prompt: result.prompt };
++		},
++		handleTui: async (command, runtime) => {
++			const prompt = await runtime.ctx.handleLoopCommand(command.args);
++			clearSubmittedText(runtime);
++			// Surface any inline prompt so the dispatcher returns it and the normal
++			// submit flow runs the first loop iteration (recording it as the loop prompt).
++			if (prompt) return { prompt };
++		},
++	},
++	{
++		name: "queue",
++		icon: "inbox",
++		description: "排队一条消息，在 agent 让出回合后发送",
++		inlineHint: "<message>",
++		allowArgs: true,
++		handleTui: async (command, runtime) => {
++			await runtime.ctx.handleQueueCommand(
++				command.args,
++				runtime.draftDetached ? { ...runtime.input, text: command.text } : undefined,
++			);
++		},
++	},
++	{
++		name: "model",
++		inline: true,
++		aliases: ["models"],
++		icon: "model",
++		description: "为当前会话切换模型",
++		acpDescription: "Show current model selection",
++		inlineHint: "[model]",
++		allowArgs: true,
++		modelArgument: true,
++		getTuiAutocompleteDescription: modelAutocompleteDescription,
++		handle: async (command, runtime) => {
++			if (!command.args) {
++				await outputCurrentModel(runtime);
++				return;
++			}
++			const selector = command.args.trim();
++			const { model: match, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
++			if (!match) {
++				return usage(
++					`Unknown model: ${selector}. Use ACP \`session/setModel\` for picker-driven selection or list available models with /model.`,
++					runtime,
++				);
++			}
++			const speedError = speed && modelSpeedError(match, speed);
++			if (speedError) return usage(speedError, runtime);
++			return changeModel(runtime, "Failed to set model", async () => {
++				await runtime.session.setModel(match);
++				if (thinkingLevel !== undefined) runtime.session.setThinkingLevel(thinkingLevel);
++				if (speed) runtime.session.setModelSpeed(speed);
++				return `Model set to ${match.provider}/${match.id}.`;
++			});
++		},
++		handleTui: async (command, runtime) => {
++			clearSubmittedText(runtime);
++			const selector = command.args.trim();
++			if (selector) await switchModelTui(selector, runtime.ctx);
++			else runtime.ctx.showModelSelector();
++		},
++	},
++	{
++		name: "switch",
++		inline: true,
++		icon: "swap",
++		get description() {
++			return `Switch model for this session (same as ${formatKeyHint("alt+p")}); accepts fuzzy ids, provider/id, @role, :level, :speed`;
++		},
++		acpDescription: "Switch model for this session only",
++		acpInputHint: "[model]",
++		inlineHint: "[model]",
++		allowArgs: true,
++		modelArgument: true,
++		getTuiAutocompleteDescription: modelAutocompleteDescription,
++		handle: async (command, runtime) => {
++			const selector = command.args.trim();
++			if (!selector) {
++				await outputCurrentModel(runtime);
++				return;
++			}
++			const { model, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
++			if (!model) return usage(`Unknown model: ${selector}`, runtime);
++			const speedError = speed && modelSpeedError(model, speed);
++			if (speedError) return usage(speedError, runtime);
++			return changeModel(runtime, "Failed to switch model", async () => {
++				await runtime.session.setModelTemporary(model, thinkingLevel);
++				if (speed) runtime.session.setModelSpeed(speed);
++				return `Session-only model: ${formatModelString(model)}.`;
++			});
++		},
++		handleTui: async (command, runtime) => {
++			clearSubmittedText(runtime);
++			const selector = command.args.trim();
++			if (selector) await switchModelTui(selector, runtime.ctx);
++			else runtime.ctx.showModelSelector({ temporaryOnly: true });
++		},
++	},
++	speedToggle("fast", "Toggle fast service (priority tier)"),
++	speedToggle("ultrafast", "Toggle Ultrafast service on supported OpenAI-family models"),
++	{
++		name: "slow",
++		inline: true,
++		inlineArgumentCompleter: () => completeToggle,
++		icon: "fast",
++		description: "切换慢速模式：OpenAI 和 Google 使用 flex 层级；Claude 会话达到上限后，Anthropic 以低优先级继续",
++		allowArgs: true,
++		...replyHandlers("Usage: /slow [on|off]\nCheck status with /session info.", runSlowCommand),
++	},
++	{
++		name: "skillful",
++		inline: true,
++		icon: "compass",
++		description: "切换是否在系统提示词中列出可用技能（仅本次会话）",
++		acpDescription: "Toggle skill listing",
++		acpInputHint: "[on|off|status]",
++		subcommands: subcommands({
++			on: inlineChoice("List skills in the prompt for this session"),
++			off: inlineChoice("Omit the skills listing for this session"),
++			status: inlineChoice("Show skill listing status"),
++		}),
++		allowArgs: true,
++		getTuiAutocompleteDescription: runtime =>
++			`Skill listing: ${cfgSkillful.get(runtime.ctx.viewSession.settings) ? "on" : "off"}`,
++		...replyHandlers("Usage: /skillful [on|off|status]", async (args, session, _settings, tui) => {
++			const arg = args.trim().toLowerCase();
++			if (arg === "status") {
++				const state = cfgSkillful.get(session.settings) ? "on" : "off";
++				return `Skill listing: ${state}${tui ? "." : " (session override; default from the skillful setting)."}`;
++			}
++			let enabled: boolean;
++			if (arg === "on" || arg === "off") enabled = await session.setSkillful(arg === "on");
++			else if (!arg || arg === "toggle") enabled = await session.toggleSkillful();
++			else return undefined;
++			return `Skill listing ${enabled ? "enabled" : "disabled"} for this session.`;
++		}),
++	},
++	{
++		name: "text-tools",
++		inline: true,
++		icon: "compass",
++		description: "允许当前模型通过文本调用工具（危险，按模型保存）",
++		acpDescription: "Allow tool calls written as text (dangerous)",
++		acpInputHint: "[on|off|reset|status]",
++		subcommands: subcommands({
++			on: inlineChoice("Dangerous: run calls this model writes as text, injected ones included"),
++			off: inlineChoice("Refuse them without notices"),
++			reset: inlineChoice("Forget what is saved for this model"),
++			status: inlineChoice("Show whether they run"),
++		}),
++		allowArgs: true,
++		...replyHandlers("Usage: /text-tools [on|off|reset|status]", async (args, session) => {
++			const arg = args.trim().toLowerCase();
++			const model = session.model;
++			if (!model) return { error: "No model selected." };
++			const consent = session.textToolCallConsent;
++			if (arg === "on" && hasKnownNativeToolCalls(model)) return { error: consent.status(model) };
++			if (arg === "on" || arg === "off" || arg === "reset") {
++				consent.set(model, arg === "reset" ? undefined : arg === "on");
++				// An in-band dialect carries the tools in the prompt.
++				if (session.agent.configuredDialect(model) !== undefined) await session.forceHeadFold();
++			} else if (arg && arg !== "status") return undefined;
++			return { result: consent.status(model) };
++		}),
++	},
++	{
++		name: "extended-context",
++		inline: true,
++		icon: "expand",
++		description: "切换本次会话的扩展上下文窗口",
++		acpDescription: "Toggle extended context",
++		acpInputHint: "[on|off|status]",
++		subcommands: subcommands({
++			on: inlineChoice("Enable larger context windows"),
++			off: inlineChoice("Use default or standard-pricing context windows"),
++			status: inlineChoice("Show extended context status"),
++		}),
++		allowArgs: true,
++		getTuiAutocompleteDescription: runtime =>
++			`Extended context: ${cfgExtendedContext.get(runtime.ctx.viewSession.settings) ? "on" : "off"}`,
++		...replyHandlers("Usage: /extended-context [on|off|status]", (args, _session, settings) => {
++			const arg = args.trim().toLowerCase();
++			const current = cfgExtendedContext.get(settings);
++			if (arg === "status") return `Extended context is ${current ? "on" : "off"}.`;
++			const enabled = toggleTarget(arg === "toggle" ? "" : arg, current);
++			if (enabled === undefined) return undefined;
++			// Session-scoped override: a persisted write would resize every running instance's window.
++			cfgExtendedContext.override(settings, enabled);
++			return `Extended context ${enabled ? "enabled" : "disabled"} for this session.`;
++		}),
++	},
++	{
++		name: "computer",
++		inline: true,
++		inlineArgumentCompleter: () => completeToggle,
++		icon: "computer",
++		description: "切换本次会话的电脑操作功能",
++		allowArgs: true,
++		// Session-scoped override, never persisted; the session's setting listener reconciles
++		// the prompt without a mid-session cache-busting rebuild.
++		handle: replyHandlers("Usage: /computer [on|off]\nCheck status with /session info.", (args, session) => {
++			const enable = toggleTarget(args.toLowerCase(), cfgComputerEnabled.get(session.settings));
++			if (enable === undefined) return undefined;
++			if (!switchPrelude(session, COMPUTER_PRELUDE, enable)) return "Computer use is unavailable in this session.";
++			return `Computer use ${enable ? "enabled" : "disabled"} for this session.`;
++		}).handle,
++	},
++	{
++		name: "ratchet",
++		icon: "loop",
++		description: "为大模型流程创建或复用评测，并在无人值守时迭代优化",
++		inlineHint: "[flow and goal]",
++		allowArgs: true,
++		handle: (command, runtime) => {
++			const armed = prepareRatchet(runtime.session, command.args);
++			if ("error" in armed) return usage(armed.error, runtime);
++			return { prompt: armed.kickoff };
++		},
++		handleTui: async (command, runtime) => {
++			const { session } = runtime.ctx;
++			const armed = prepareRatchet(session, command.args);
++			clearSubmittedText(runtime);
++			if ("error" in armed) {
++				runtime.ctx.showWarning(armed.error);
++				return;
++			}
++			// Same delivery as /guided-goal: the kickoff is a hidden developer message queued behind
++			// any in-flight run; the agent's batched `ask` is the first thing the user sees.
++			const images = runtime.input?.images?.length ? runtime.input.images : undefined;
++			if (session.isStreaming) {
++				await session.followUp(armed.kickoff, images, { synthetic: true });
++				return;
++			}
++			try {
++				await session.prompt(armed.kickoff, images ? { synthetic: true, images } : { synthetic: true });
++			} catch (error) {
++				if (!(error instanceof AgentBusyError)) throw error;
++				await session.followUp(armed.kickoff, images, { synthetic: true });
++			}
++		},
++	},
++	{
++		name: "prewalk",
++		icon: "prewalk",
++		description: "启用、重新开始或取消一次性模型交接",
++		allowArgs: true,
++		allowFileArgs: false,
++		acpDescription: "Arm, restart, or cancel prewalk",
++		acpInputHint: "[into] | restart [from] [into] | off",
++		subcommands: subcommands({
++			restart: [
++				"Return to the planning model and re-arm the handoff (default prewalk.from → prewalk.into)",
++				"[from] [into]",
++			],
++			off: "Cancel this session's handoff without changing the active model",
++		}),
++		handle: async (command, runtime) => {
++			const [verb, ...rest] = command.args.trim().split(/\s+/).filter(Boolean);
++			const keyword = verb?.toLowerCase();
++			const restart = keyword === "restart";
++			const off = keyword === "off";
++			const args = restart || off ? rest : verb ? [verb, ...rest] : [];
++			if (args.length > (restart ? 2 : off ? 0 : 1)) {
++				return usage("Usage: /prewalk [into] | restart [from] [into] | off", runtime);
++			}
++			const { session } = runtime;
++			if (off) {
++				const armed = session.getPrewalkState() !== undefined;
++				session.disarmPrewalk();
++				await runtime.output(
++					armed
++						? "Prewalk off: canceled this session's pending handoff; keeping the active model."
++						: "Prewalk already off for this session; keeping the active model.",
++				);
++				return;
++			}
++			const into = (restart ? args[1] : args[0]) ?? cfgPrewalkInto.get(runtime.settings);
++			const target = resolveAuthedModel(into, runtime);
++			if (typeof target === "string") return usage(target, runtime);
++			if (!restart) {
++				if (session.armPrewalk(target.model, target.thinkingLevel)) {
++					await runtime.output(
++						`Prewalk on: switching to ${target.model.provider}/${target.model.id} at the next edit/write (todo-gated).`,
++					);
++				}
++				return;
++			}
++			const from = args[0] ?? cfgPrewalkFrom.get(runtime.settings);
++			const source = resolveAuthedModel(from, runtime);
++			if (typeof source === "string") return usage(source, runtime);
++			const result = await session.restartPrewalk(
++				source.model,
++				source.thinkingLevel,
++				target.model,
++				target.thinkingLevel,
++			);
++			if (result === "rejected") return;
++			const sourceLabel = `${from} (${source.model.provider}/${source.model.id})`;
++			const targetLabel = `${into} (${target.model.provider}/${target.model.id})`;
++			await runtime.output(
++				result === "armed"
++					? `Prewalk restarted: using ${sourceLabel} for planning, then switching to ${targetLabel} at the next edit/write (todo-gated).`
++					: `Prewalk reset: using ${sourceLabel}; ${into} resolves to the same model and thinking level, so no handoff was armed.`,
++			);
++		},
++	},
++	{
++		name: "modelpreset",
++		icon: "model",
++		description: "保存和切换模型预设（角色模型及思考强度）",
++		acpDescription: "Manage model presets",
++		acpInputHint: "[list|save|switch|clear|delete] [name]",
++		inlineHint: "[save|switch|clear|delete|list] [name]",
++		subcommands: subcommands({
++			list: "List saved presets",
++			save: ["Save the current role models and thinking level", "<name>"],
++			switch: ["Apply a saved preset", "<name>"],
++			clear: "Leave the current preset for the configured role models",
++			delete: ["Delete a saved preset", "<name>"],
++		}),
++		allowArgs: true,
++		getTuiAutocompleteDescription: runtime => {
++			const count = getModelPresetNames(runtime.ctx.settings).length;
++			return count > 0 ? `Presets: ${count} saved` : "Presets: none saved";
++		},
++		handle: async (command, runtime) => {
++			const outcome = await runPresetsCommand(command.args, runtime.settings, runtime.session);
++			if (outcome.usage) return usage(outcome.message, runtime);
++			await runtime.output(outcome.message);
++			if (outcome.switched) await runtime.notifyTitleChanged?.();
++			if (outcome.changedConfig) await runtime.notifyConfigChanged?.();
++		},
++		handleTui: async (command, runtime) => {
++			clearSubmittedText(runtime);
++			const { ctx } = runtime;
++			let args = command.args;
++			if (!args.trim()) {
++				const names = getModelPresetNames(ctx.settings);
++				if (names.length === 0) {
++					ctx.showStatus(NO_PRESETS_MESSAGE);
++					return;
++				}
++				const active = findActiveModelPreset(ctx.settings);
++				// Preset names never hold spaces or parentheses, so this entry cannot collide with one.
++				const options = ctx.settings.sessionModelPreset ? [...names, NO_PRESET_OPTION] : names;
++				// Opens on the preset in use; typing filters, as in the other pickers.
++				const picked = await ctx.showHookSelector(
++					"Switch to model preset",
++					options,
++					{
++						initialIndex: active === undefined ? undefined : Math.max(0, names.indexOf(active)),
++						searchable: true,
++					},
++					{ kind: "user" },
++				);
++				if (picked === undefined) return;
++				args = picked === NO_PRESET_OPTION ? "clear" : `switch ${picked}`;
++			}
++			const outcome = await runPresetsCommand(args, ctx.settings, ctx.session);
++			if (outcome.switched) {
++				ctx.statusLine.refresh();
++				ctx.updateEditorBorderColor();
++			}
++			if (outcome.failed || outcome.usage || outcome.shadowed) ctx.showWarning(outcome.message);
++			else ctx.showStatus(outcome.message, outcome.changedConfig ? feedback.state : undefined);
++		},
++	},
++	{
++		name: "sampling",
++		inline: true,
++		icon: "gauge",
++		description: "查看或覆盖本次会话的采样参数（支持程度因服务商而异）",
++		inlineHint: "[parameter] [value|default]",
++		allowArgs: true,
++		subcommandOptional: true,
++		subcommands: SAMPLING_PARAMETERS.map(({ name, description }) => ({
++			name,
++			description,
++			usage: "[value|default]",
++			inline: true,
++		})),
++		handle: async (command, runtime) => {
++			const { verb, rest } = parseSubcommand(command.args);
++			const { session } = runtime;
++			if (!verb) {
++				await runtime.output(
++					SAMPLING_PARAMETERS.map(({ name, key }) => formatSamplingParameter(name, session.agent[key])).join(", "),
++				);
++				return;
++			}
++			const parameter = SAMPLING_PARAMETERS.find(({ name }) => name === verb);
++			if (!parameter) return usage("Usage: /sampling [temperature|top_p|top_k] [value|default]", runtime);
++
++			if (rest) {
++				if (rest.toLowerCase() === "default") {
++					await session.setSamplingOverride(parameter.key, undefined);
++				} else {
++					const value = Number(rest);
++					if (!DECIMAL.test(rest) || !parameter.accepts(value)) {
++						return usage(`${parameter.name} expects ${parameter.description}, or default.`, runtime);
++					}
++					await session.setSamplingOverride(parameter.key, value);
++				}
++			}
++			await runtime.output(formatSamplingParameter(parameter.name, session.agent[parameter.key]));
++		},
++	},
++	{
++		name: "dose",
++		icon: "gauge",
++		description: "按预设或 L43N1087+0.2 这样的格式调整本次会话的模型神经元",
++		inlineHint: "[preset[*scale] | L<layer>N<neuron>±<dose> ... | off]",
++		allowArgs: true,
++		handle: async (command, runtime) => {
++			const { session } = runtime;
++			const { model } = session;
++			const args = command.args.trim();
++			if (args.toLowerCase() === "off") {
++				await session.setDoses(undefined);
++				await runtime.output("Neuron doses off.");
++				return;
++			}
++			if (!model?.supportsDoses) {
++				return usage(`${model?.name ?? "The current model"} does not take neuron doses.`, runtime);
++			}
++			const presets = dosePresets(model);
++			if (args) {
++				const parsed = parseDoses(args, presets);
++				if ("error" in parsed) return usage(parsed.error, runtime);
++				await session.setDoses({ modelId: model.id, neurons: parsed.neurons });
++			}
++			const { doses } = session;
++			await runtime.output(
++				doses?.modelId === model.id
++					? `Dosing ${formatDoses(doses.neurons)}. /dose off stops.`
++					: `No neurons dosed. Presets: ${Object.keys(presets).join(", ")}.`,
++			);
++		},
++	},
++	{
++		name: "effort",
++		inline: true,
++		inlineArgumentCompleter: buildEffortArgumentCompletions,
++		icon: "gauge",
++		get description() {
++			return `Set reasoning effort (thinking level, intelligence) for this session; ${formatKeyHint("shift+tab")} cycles levels`;
++		},
++		acpDescription: "Set or show reasoning effort (thinking level, intelligence)",
++		acpInputHint: "[level]",
++		inlineHint: "[level]",
++		allowArgs: true,
++		subcommands: CLI_THINKING_LEVELS.map(level => ({
++			name: level,
++			description: getConfiguredThinkingLevelMetadata(level).description,
++		})),
++		getTuiAutocompleteDescription: runtime =>
++			`Thinking: ${runtime.ctx.viewSession.configuredThinkingLevel() ?? "model default"}`,
++		handle: async (command, runtime) => {
++			const session = runtime.session;
++			if (!command.args.trim()) {
++				await runtime.output(
++					session.model?.reasoning
++						? `Thinking: ${session.configuredThinkingLevel() ?? "model default"}\nAvailable: ${session.getAvailableEffortSelectors().join(", ")}`
++						: noThinkingMessage(session),
++				);
++				return;
++			}
++			const resolved = resolveThinkingArgument(session, command.args);
++			if ("error" in resolved) return usage(resolved.error, runtime);
++			session.setThinkingLevel(resolved.level);
++			await runtime.output(
++				`Thinking set to ${getConfiguredThinkingLevelMetadata(resolved.level, session.model).label}.`,
++			);
++			// `setThinkingLevel` emits `thinking_level_changed`, which hosts with a
++			// session-lifetime subscription (ACP) already turn into a config push.
++			await runtime.notifyConfigChanged?.({ handledBySessionEvent: true });
++		},
++		handleTui: (command, runtime) => {
++			clearSubmittedText(runtime);
++			const { ctx } = runtime;
++			const session = ctx.viewSession;
++			if (!command.args.trim()) {
++				if (session.model?.reasoning) ctx.showThinkingSelector();
++				else ctx.showStatus(noThinkingMessage(session));
++				return;
++			}
++			const resolved = resolveThinkingArgument(session, command.args);
++			if ("error" in resolved) {
++				ctx.showError(resolved.error);
++				return;
++			}
++			// thinking_level_changed refreshes the status line and editor border.
++			session.setThinkingLevel(resolved.level);
++			ctx.showStatus(
++				`Thinking set to ${getConfiguredThinkingLevelMetadata(resolved.level, session.model).label}.`,
++				feedback.state,
++			);
++		},
++	},
++];
++
++function formatSamplingParameter(name: string, value: number | undefined): string {
++	return `${name}: ${value ?? "provider default"}`;
++}
++
++const NO_PRESETS_MESSAGE = "No model presets saved. Use /modelpreset save <name> to create one.";
++const NO_PRESET_OPTION = "(no preset: configured role models)";
++
++interface PresetsCommandOutcome {
++	message: string;
++	shadowed?: boolean;
++	usage?: boolean;
++	failed?: boolean;
++	switched?: boolean;
++	changedConfig?: boolean;
++}
++
++/** Shared by the ACP and TUI handlers of `/modelpreset`; `args` is everything after the command name. */
++async function runPresetsCommand(
++	args: string,
++	settings: Settings,
++	session: ModelPresetSession,
++): Promise<PresetsCommandOutcome> {
++	const [sub = "list", ...rest] = args.trim().split(/\s+/).filter(Boolean);
++	const name = rest.join(" ");
++	if (sub === "list") {
++		const names = getModelPresetNames(settings);
++		return { message: names.length > 0 ? `Model presets: ${names.join(", ")}` : NO_PRESETS_MESSAGE };
++	}
++	if (sub === "clear") {
++		if (name) return { message: "Usage: /modelpreset clear", usage: true };
++		const result = await applyModelPreset(settings, session, undefined);
++		return {
++			message: formatModelPresetSwitch(undefined, result),
++			failed: result.kind !== "switched",
++			switched: result.kind === "switched",
++			changedConfig: result.kind === "switched" || result.kind === "failed",
++		};
++	}
++	if (sub !== "save" && sub !== "switch" && sub !== "delete") {
++		return {
++			message: "Usage: /modelpreset [list | save <name> | switch <name> | clear | delete <name>]",
++			usage: true,
++		};
++	}
++	if (!name) return { message: `Usage: /modelpreset ${sub} <name>`, usage: true };
++	if (sub === "save") {
++		if (!isValidModelPresetName(name)) {
++			return { message: `Invalid preset name "${name}": use a letter, then letters, digits, - or _`, usage: true };
++		}
++		return { ...saveSessionModelPreset(settings, session, name), changedConfig: true };
++	}
++	if (sub === "switch") {
++		const result = await applyModelPreset(settings, session, name);
++		return {
++			message: formatModelPresetSwitch(name, result),
++			failed: result.kind !== "switched",
++			switched: result.kind === "switched",
++			changedConfig: result.kind === "switched" || result.kind === "failed",
++		};
++	}
++	const result = deleteModelPreset(settings, name);
++	if (result === "deleted") return { message: `Deleted model preset "${name}"`, changedConfig: true };
++	if (result === "project") {
++		return { message: `Preset "${name}" is defined by a project or --config file; remove it there`, failed: true };
++	}
++	return { message: `Preset not found: ${name}`, failed: true };
++}
+diff --git a/packages/coding-agent/src/slash-commands/helpers/effort.ts b/packages/coding-agent/src/slash-commands/helpers/effort.ts
+index c450ece..dd957d2 100644
+--- a/packages/coding-agent/src/slash-commands/helpers/effort.ts
++++ b/packages/coding-agent/src/slash-commands/helpers/effort.ts
+@@ -1,4 +1,5 @@
+ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
++import { isCopilotAuto } from "@oh-my-pi/pi-ai/providers/github-copilot-auto";
+ import { resolveServedEffortForModel } from "@oh-my-pi/pi-catalog/model-thinking";
+ import type { AgentViewSession } from "../../session/agent-session-handle";
+ import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
+@@ -22,7 +23,10 @@ export function resolveThinkingArgument(
+ 	if (!session.model?.reasoning) return { error: noThinkingMessage(session) };
+ 	const choices = session.getAvailableEffortSelectors();
+ 	const selector = args.trim().toLowerCase();
+-	const parsed = parseCliThinkingLevel(selector);
++	const parsed =
++		isCopilotAuto(session.model) && (selector === "default" || selector === "inherit")
++			? ThinkingLevel.Inherit
++			: parseCliThinkingLevel(selector);
+ 	if (parsed === undefined) {
+ 		return { error: `Unknown thinking level: ${selector}. Available: ${choices.join(", ")}` };
+ 	}
+diff --git a/packages/coding-agent/src/thinking/levels.ts b/packages/coding-agent/src/thinking/levels.ts
+index 9bab9b3..a514b8d 100644
+--- a/packages/coding-agent/src/thinking/levels.ts
++++ b/packages/coding-agent/src/thinking/levels.ts
+@@ -1,4 +1,9 @@
+ import type { ResolvedThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
++import {
++	COPILOT_AUTO_EFFORTS,
++	isCopilotAuto,
++	isCopilotAutoEffort,
++} from "@oh-my-pi/pi-ai/providers/github-copilot-auto";
+ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
+ import { Effort, STANDARD_EFFORTS, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+@@ -144,8 +149,14 @@ export function takesPerMessageEffort(model: Model): boolean {
+ 	);
+ }
+ 
++/** Auto's no-override choice followed by the only available preference levels. */
++export function copilotAutoThinkingSelectors(model: Model | undefined): ConfiguredThinkingLevel[] | undefined {
++	return isCopilotAuto(model) ? [ThinkingLevel.Inherit, ...COPILOT_AUTO_EFFORTS] : undefined;
++}
++
+ /** Whether `model` can run with thinking off; the others think at their lowest effort instead. */
+ export function canTurnThinkingOff(model: Model | undefined): boolean {
++	if (isCopilotAuto(model)) return false;
+ 	const thinking = model?.thinking;
+ 	return !thinking?.requiresEffort || thinking.suppressWhenOff === true;
+ }
+@@ -158,6 +169,7 @@ export function resolveThinkingLevelForModel(
+ 	model: Model | undefined,
+ 	level: ThinkingLevel | undefined,
+ ): ResolvedThinkingLevel | undefined {
++	if (isCopilotAuto(model)) return isCopilotAutoEffort(level) ? level : undefined;
+ 	if (level === undefined || level === ThinkingLevel.Inherit) {
+ 		return undefined;
+ 	}
+@@ -203,6 +215,7 @@ export function newSessionThinkingLevel(
+ 	roleLevel: ConfiguredThinkingLevel | undefined,
+ 	configuredDefault: ConfiguredThinkingLevel | undefined,
+ ): ConfiguredThinkingLevel | undefined {
++	if (isCopilotAuto(model)) return isCopilotAutoEffort(roleLevel) ? roleLevel : undefined;
+ 	if (roleLevel !== undefined) return roleLevel;
+ 	if (configuredDefault === AUTO_THINKING || configuredDefault === Effort.Persistent) {
+ 		return automaticThinkingLevel(model, configuredDefault);
+@@ -218,6 +231,7 @@ export function resolveConfiguredThinkingLevel(
+ 	model: Model | undefined,
+ 	selector: ConfiguredThinkingLevel | undefined,
+ ): ResolvedThinkingLevel | undefined {
++	if (isCopilotAuto(model)) return isCopilotAutoEffort(selector) ? selector : undefined;
+ 	return selector === AUTO_THINKING
+ 		? resolveProvisionalAutoLevel(model)
+ 		: resolveThinkingLevelForModel(model, selector);
+@@ -285,7 +299,18 @@ export function parseConfiguredThinkingLevel(value: string | null | undefined):
+ }
+ 
+ /** Returns display metadata for a configured selector, including `auto`. */
+-export function getConfiguredThinkingLevelMetadata(level: ConfiguredThinkingLevel): ConfiguredThinkingLevelMetadata {
++export function getConfiguredThinkingLevelMetadata(
++	level: ConfiguredThinkingLevel,
++	model?: Model,
++): ConfiguredThinkingLevelMetadata {
++	if (isCopilotAuto(model)) {
++		if (level === ThinkingLevel.Inherit) {
++			return { value: level, label: "default", description: "使用 GitHub 选中模型的默认档" };
++		}
++		if (isCopilotAutoEffort(level)) {
++			return { value: level, label: level, description: "仅在 GitHub 选中的模型支持此档时发送" };
++		}
++	}
+ 	return level === AUTO_THINKING ? AUTO_THINKING_METADATA : getThinkingLevelMetadata(level);
+ }
+ 
+diff --git a/packages/coding-agent/src/ui/overlays/pickers/model-hub-state.ts b/packages/coding-agent/src/ui/overlays/pickers/model-hub-state.ts
+index a8ee9a7..12467cf 100644
+--- a/packages/coding-agent/src/ui/overlays/pickers/model-hub-state.ts
++++ b/packages/coding-agent/src/ui/overlays/pickers/model-hub-state.ts
+@@ -51,7 +51,12 @@ import type {
+ 	ModelRoleSelectionScope,
+ 	ScopedModelItem,
+ } from "../../../modes/view-model/overlays/model-hub";
+-import { AUTO_THINKING, canTurnThinkingOff, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
++import {
++	AUTO_THINKING,
++	canTurnThinkingOff,
++	copilotAutoThinkingSelectors,
++	getConfiguredThinkingLevelMetadata,
++} from "../../../thinking/levels";
+ import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
+ import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
+ import { hubGeometry } from "../../styles/pickers/hub-frame";
+@@ -560,6 +565,8 @@ export class ModelHubState {
+ 	/** Thinking levels a role assignment can apply to `model` (none when it does not reason). */
+ 	thinkingOptionsFor(model: Model): ConfiguredThinkingLevel[] {
+ 		if (!model.reasoning) return [];
++		const copilot = copilotAutoThinkingSelectors(model);
++		if (copilot) return copilot;
+ 		const off = canTurnThinkingOff(model) ? [ThinkingLevel.Off] : [];
+ 		if (model.thinking?.unverified) return [ThinkingLevel.Inherit, ...off, ...getSupportedEfforts(model)];
+ 		return [ThinkingLevel.Inherit, ...off, AUTO_THINKING, ...getSupportedEfforts(model)];
+diff --git a/packages/coding-agent/src/ui/overlays/pickers/thinking-selector.tsx b/packages/coding-agent/src/ui/overlays/pickers/thinking-selector.tsx
+index ea73473..e25fc60 100644
+--- a/packages/coding-agent/src/ui/overlays/pickers/thinking-selector.tsx
++++ b/packages/coding-agent/src/ui/overlays/pickers/thinking-selector.tsx
+@@ -4,6 +4,7 @@
+  * with a depth meter (off empty to max full; non-depth modes have none).
+  */
+ import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
++import type { Model } from "@oh-my-pi/pi-ai";
+ import type { JSXNode } from "@oh-my-pi/pi-tui";
+ import type { TspPickerItem } from "@oh-my-pi/pi-wire";
+ import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
+@@ -12,6 +13,7 @@ import { SelectSheet } from "./select-sheet";
+ 
+ export interface ThinkingSelectorProps {
+ 	readonly current: ConfiguredThinkingLevel | undefined;
++	readonly model?: Model;
+ 	readonly levels: readonly ConfiguredThinkingLevel[];
+ 	onSelect(level: ConfiguredThinkingLevel): void;
+ 	onCancel(): void;
+@@ -19,7 +21,7 @@ export interface ThinkingSelectorProps {
+ 
+ export function ThinkingSelector(props: ThinkingSelectorProps): JSXNode {
+ 	const items: TspPickerItem[] = props.levels.map(level => {
+-		const meta = getConfiguredThinkingLevelMetadata(level);
++		const meta = getConfiguredThinkingLevelMetadata(level, props.model);
+ 		const item: TspPickerItem = { id: meta.value, label: meta.label, detail: meta.description };
+ 		if (level === AUTO_THINKING || level === Effort.Persistent) return item;
+ 		const depth =
+diff --git a/packages/coding-agent/src/ui/transcript/messages/assistant-message.tsx b/packages/coding-agent/src/ui/transcript/messages/assistant-message.tsx
+index c4264c5..29ac111 100644
+--- a/packages/coding-agent/src/ui/transcript/messages/assistant-message.tsx
++++ b/packages/coding-agent/src/ui/transcript/messages/assistant-message.tsx
+@@ -78,6 +78,7 @@ import {
+ import {
+ 	assistantShowsError,
+ 	resolveAssistantErrorPresentation,
++	visibleCopilotAutoSelection,
+ } from "../../../session/transcript/transcript-render-helpers";
+ import type { AssistantTextRenderer, AssistantThinkingRenderer } from "../../../extensibility/extensions/render-types";
+ import { extensionTheme, renderExtension } from "../../extensions/render-output";
+@@ -847,6 +848,46 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }):
+ 				actions={actions}
+ 				delayMs={() => read(model.requestDelayMs)}
+ 			/>
++			{() => {
++				const message = reply()?.answer;
++				if (!message || !flag(model.finalized, false) || rewound()) return undefined;
++				const id = visibleCopilotAutoSelection(message);
++				return (
++					id && (
++						<text
++							key="copilot-auto-selection"
++							role="omp.marker.copilot-auto-selection"
++							spans={[{ t: "Auto 选中模型：" + id, s: "muted" }]}
++							truncate="end"
++						/>
++					)
++				);
++			}}
++			{() => {
++				const message = reply()?.answer;
++				if (!message || !flag(model.finalized, false) || rewound() || !visibleCopilotAutoSelection(message)) {
++					return undefined;
++				}
++				const effort = message.copilotAutoEffort;
++				if (!effort || !["low", "medium", "high"].includes(effort.requested) || typeof effort.sent !== "boolean") {
++					return undefined;
++				}
++				return (
++					<text
++						key="copilot-auto-effort"
++						role="omp.marker.copilot-auto-effort"
++						spans={[
++							{
++								t: effort.sent
++									? "推理档位：已请求 " + effort.requested
++									: "推理档位：" + effort.requested + " 未应用（使用模型默认）",
++								s: effort.sent ? "muted" : "warning",
++							},
++						]}
++						truncate="end"
++					/>
++				);
++			}}
+ 			{() => {
+ 				const info = read(model.servedModelMismatch);
+ 				return info && <ServedModelMarker info={info} />;
+diff --git a/packages/coding-agent/test/slash-commands/effort.test.ts b/packages/coding-agent/test/slash-commands/effort.test.ts
+index 56e4390..a75033c 100644
+--- a/packages/coding-agent/test/slash-commands/effort.test.ts
++++ b/packages/coding-agent/test/slash-commands/effort.test.ts
+@@ -1,6 +1,9 @@
+ import { describe, expect, it } from "bun:test";
+ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
+ import { Effort } from "@oh-my-pi/pi-catalog/effort";
++import { withCopilotAuto } from "@oh-my-pi/pi-ai/providers/github-copilot-auto";
++import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
++import { thinkingSlider } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-picker";
+ import type { Model } from "@oh-my-pi/pi-catalog/types";
+ import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+@@ -14,12 +17,13 @@ import {
+ 	type SlashCommandRuntime,
+ } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+ import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
+-import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
++import { AUTO_THINKING, newSessionThinkingLevel } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+ import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+ 
+ function harness(
+ 	options: {
+ 		reasoning?: boolean;
++		copilotAuto?: boolean;
+ 		efforts?: readonly Effort[];
+ 		effortMap?: Partial<Record<Effort, string>>;
+ 		ceiling?: Effort;
+@@ -29,15 +33,17 @@ function harness(
+ 	const events: string[] = [];
+ 	let configured: ConfiguredThinkingLevel | undefined;
+ 	let configChanges = 0;
+-	const model = {
+-		provider: "test",
+-		id: "test-model",
+-		reasoning: options.reasoning ?? true,
+-		thinking: {
+-			efforts: options.efforts ?? [Effort.Low, Effort.Medium, Effort.High],
+-			...(options.effortMap ? { effortMap: options.effortMap } : {}),
+-		},
+-	} as unknown as Model;
++	const model = options.copilotAuto
++		? withCopilotAuto([getBundledModel("github-copilot", "gpt-4o")]).at(-1)!
++		: ({
++				provider: "test",
++				id: "test-model",
++				reasoning: options.reasoning ?? true,
++				thinking: {
++					efforts: options.efforts ?? [Effort.Low, Effort.Medium, Effort.High],
++					...(options.effortMap ? { effortMap: options.effortMap } : {}),
++				},
++			} as unknown as Model);
+ 	// Real ModelControls: the selector list under test is the production one.
+ 	const controls = new ModelControls(
+ 		{
+@@ -74,6 +80,7 @@ function harness(
+ 	} as unknown as SlashCommandRuntime;
+ 	const effort = buildTuiBuiltinSlashCommands({ ctx } as TuiSlashCommandRuntime).find(item => item.name === "effort");
+ 	return {
++		model,
+ 		outputs,
+ 		events,
+ 		controls,
+@@ -146,6 +153,26 @@ describe("/effort slash command", () => {
+ 		]);
+ 	});
+ 
++	it("offers Auto only default, low, medium, and high without inheriting the global level", async () => {
++		const h = harness({ copilotAuto: true });
++		expect(await h.completions()).toEqual(["default", "low", "medium", "high"]);
++		expect(newSessionThinkingLevel(h.model, undefined, Effort.High)).toBeUndefined();
++		expect(newSessionThinkingLevel(h.model, Effort.High, Effort.Medium)).toBe(Effort.High);
++		const slider = thinkingSlider(h.model, undefined);
++		expect(slider.steps).toEqual([ThinkingLevel.Inherit, Effort.Low, Effort.Medium, Effort.High]);
++		expect(slider.value).toBe(ThinkingLevel.Inherit);
++		const levels = Array.from({ length: 4 }, () => h.controls.cycleThinkingLevel());
++		expect(levels).toEqual([Effort.Low, Effort.Medium, Effort.High, ThinkingLevel.Inherit]);
++		await h.run("HIGH");
++		expect(h.level()).toBe(Effort.High);
++		await h.run("xhigh");
++		expect(h.level()).toBe(Effort.High);
++		expect(h.outputs.at(-1)).toContain("Unknown thinking level: xhigh");
++		await h.run("default");
++		expect(h.level()).toBe(ThinkingLevel.Inherit);
++		expect(h.outputs.at(-1)).toContain("set to default");
++	});
++
+ 	it("resolves an effort alias to its served tier", async () => {
+ 		const h = harness({
+ 			efforts: [Effort.Low, Effort.High, Effort.Max],
+diff --git a/packages/coding-agent/test/ui/transcript/messages/assistant-message.test.tsx b/packages/coding-agent/test/ui/transcript/messages/assistant-message.test.tsx
+index fbb538b..e153204 100644
+--- a/packages/coding-agent/test/ui/transcript/messages/assistant-message.test.tsx
++++ b/packages/coding-agent/test/ui/transcript/messages/assistant-message.test.tsx
+@@ -10,6 +10,8 @@ import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+ import { SecretObfuscator } from "../../../../src/secrets/obfuscator";
+ import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "../../../../src/session/messages";
+ import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../../../src/session/transcript/messages";
++import { Effort } from "@oh-my-pi/pi-catalog/effort";
++import { splitAssistantMessageToolTimeline } from "../../../../src/session/transcript/transcript-render-helpers";
+ import { Transcript } from "../../../../src/ui/shell/transcript";
+ import { figureWorkSettled } from "../../../../src/ui/transcript/figures/svg";
+ import { AssistantMessageBlock } from "../../../../src/ui/transcript/messages/assistant-message";
+@@ -45,6 +47,56 @@ function assistant(content: Content[], out: number, extra: Partial<AssistantMess
+ 	} as AssistantMessage;
+ }
+ 
++test("the footer names the GitHub-selected model below each finished Auto reply, never guesses", () => {
++	const message = assistant([{ type: "text", text: "Mock answer" }], 2, {
++		provider: "github-copilot",
++		model: "mai-code-2-flash",
++	});
++	const auto = { ...message, copilotAutoSelectedModel: "mai-code-2-flash" };
++	const label = "Auto 选中模型：mai-code-2-flash";
++	const env = staticEnvironment(loadThemeSync("dark"));
++	const paint = (message: AssistantMessage, finalized: boolean) => {
++		const transcript = new Transcript();
++		const block = transcript.append(() => <AssistantMessageBlock model={{ message, finalized }} />);
++		try {
++			return stripEscapes(paintNode(env, block.node, 100).rows.join("\n"));
++		} finally {
++			transcript.clear();
++		}
++	};
++	const live = paint(auto, true);
++	expect(live).toContain("Mock answer");
++	expect(live.indexOf("Mock answer")).toBeLessThan(live.indexOf(label));
++	expect(paint(JSON.parse(JSON.stringify(auto)), true)).toBe(live);
++	expect(paint(auto, false)).not.toContain(label);
++	const sent = paint({ ...auto, copilotAutoEffort: { requested: Effort.High, sent: true } }, true);
++	expect(sent).toContain("推理档位：已请求 high");
++	const unsupported = paint({ ...auto, copilotAutoEffort: { requested: Effort.Medium, sent: false } }, true);
++	expect(unsupported).toContain("推理档位：medium 未应用（使用模型默认）");
++	expect(unsupported).toContain(label);
++	expect(paint(message, true)).not.toContain("推理档位");
++	// Before this feature, Auto and direct replies that used the same concrete model look identical.
++	expect(paint(message, true)).not.toContain("Auto 选中模型");
++	expect(paint({ ...auto, stopReason: "error" }, true)).not.toContain("Auto 选中模型");
++	expect(paint({ ...auto, provider: "openrouter" }, true)).not.toContain("Auto 选中模型");
++	expect(paint({ ...auto, copilotAutoSelectedModel: "bad\x1b[3A" }, true)).not.toContain("Auto 选中模型");
++
++	const split = splitAssistantMessageToolTimeline({
++		...auto,
++		content: [
++			{ type: "text", text: "Before tools" },
++			{ type: "toolCall", id: "test-call", name: "lookup", arguments: {} },
++			{ type: "text", text: "After tools" },
++		],
++	});
++	expect(paint(split.beforeTools, true)).not.toContain(label);
++	const last = split.afterToolCalls.get("test-call");
++	if (!last) throw new Error("Missing post-tool answer");
++	const painted = paint(last, true);
++	expect(painted).toContain("After tools");
++	expect(painted.indexOf("After tools")).toBeLessThan(painted.indexOf(label));
++});
++
+ test("a recovered turn shows a compact model and error reason without terminal formatting", () => {
+ 	const message = assistant([], 0, {
+ 		stopReason: "error",
